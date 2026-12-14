@@ -582,9 +582,6 @@ impl PluginHost {
             Ok(list) => {
                 let mut out = Vec::new();
                 for src in list {
-                    if src.plugin_name() == "rustudio_Fragua" && !rustudio_core::rustudio_settings::fragua_plugin() {
-                        continue;
-                    }
                     if !self.native.is_suite_disabled(&src.plugin_name()) {
                         out.push(self.load(src));
                     }
