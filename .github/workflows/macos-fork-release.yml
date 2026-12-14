@@ -1,0 +1,55 @@
+name: macOS fork release
+
+on:
+  push:
+    tags: ['macos-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-fork-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the universal app
+        run: tools/macos/bundle.sh --universal
+      - name: Check the bundle
+        run: |
+          lipo -archs target/macos/rustudio.app/Contents/MacOS/rustudio | grep -q 'x86_64 arm64'
+          codesign --verify --strict target/macos/rustudio.app
+          test -f target/macos/rustudio.app/Contents/Resources/api-dump.json
+          test -d target/macos/rustudio.app/Contents/Resources/plugins
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          zip=$(ls target/macos/rustudio-*-macos-universal.zip)
+          cp "$zip" rustudio-macos-universal.zip
+          shasum -a 256 rustudio-macos-universal.zip > SHA256SUMS
+          cat > release-notes.md <<EOF
+          macOS universal build of rustudio from nsawill1405/rustudio@$GITHUB_SHA.
+
+          Runs on Apple Silicon and Intel Macs. The app is ad-hoc signed, not notarized: right-click it and choose Open the first time.
+
+          Verify rustudio-macos-universal.zip against SHA256SUMS before installing.
+          EOF
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" rustudio-macos-universal.zip SHA256SUMS --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" rustudio-macos-universal.zip SHA256SUMS \
+              --title "rustudio $GITHUB_REF_NAME" \
+              --notes-file release-notes.md \
+              --prerelease
+          fi
