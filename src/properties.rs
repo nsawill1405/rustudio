@@ -452,12 +452,10 @@ pub fn panel_title(ed: &Editor) -> String {
     let sel = &doc.selection;
     match sel.first().and_then(|r| doc.dom.get_by_ref(*r)) {
         Some(i) if sel.len() > 1 => {
-            let class = crate::custom_types::display_type(doc, i.referent()).unwrap_or_else(|| i.class.to_string());
-            format!("Properties - {} \"{}\" (+{} more){side}", class, i.name, sel.len() - 1)
+            format!("Properties - {} \"{}\" (+{} more){side}", i.class, i.name, sel.len() - 1)
         }
         Some(i) => {
-            let class = crate::custom_types::display_type(doc, i.referent()).unwrap_or_else(|| i.class.to_string());
-            format!("Properties - {} \"{}\"{side}", class, i.name)
+            format!("Properties - {} \"{}\"{side}", i.class, i.name)
         }
         None => format!("Properties{side}"),
     }
@@ -3810,22 +3808,13 @@ impl Editor {
     }
 
     fn attributes_section(&mut self, p: &mut Painter, first: Ref) {
-        if let Some(custom) = crate::custom_types::display_type(&self.game.doc, first) {
-            self.band(p, "Custom Type", false, None);
-            let backing = self.game.doc.class_of(first).unwrap_or_default();
-            for (name, value) in [("Type", custom), ("Backing Class", backing.to_string())] {
-                let (r, vr, _) = Self::cells(p, &format!("custom:{name}"));
-                Self::name_text(p, r, 0.0, name, text(), None);
-                Self::value_label(p, vr, &value, text());
-            }
-        }
         let mut plus = false;
         self.band(p, "Attributes", false, Some(&mut plus));
         let attrs: Vec<(String, String)> = match self.game.doc.prop(first, "Attributes") {
             Some(Variant::Attributes(a)) => {
                 let mut v: Vec<(String, String)> = a
                     .iter()
-                    .filter(|(k, _)| !k.starts_with("RBX_") && k.as_str() != crate::custom_types::TYPE_ATTR)
+                    .filter(|(k, _)| !k.starts_with("RBX_"))
                     .map(|(k, v)| (k.clone(), value_text(&self.game.doc, v)))
                     .collect();
                 v.sort();

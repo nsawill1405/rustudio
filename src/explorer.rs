@@ -1923,8 +1923,7 @@ impl Editor {
             };
             resp.on_hover_text_at_pointer(RichText::new(tip).small());
         } else {
-            let shown_class = crate::custom_types::display_type(&self.game.doc, r).unwrap_or(class);
-            resp.on_hover_text_at_pointer(RichText::new(shown_class).small());
+            resp.on_hover_text_at_pointer(RichText::new(class).small());
         }
     }
 

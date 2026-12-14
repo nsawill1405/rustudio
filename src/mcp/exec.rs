@@ -165,7 +165,6 @@ impl Editor {
             "whitebox_create" => self.mcp_writable().and_then(|_| self.mcp_whitebox_create(a)).map(Into::into),
             "whitebox_edit" => self.mcp_writable().and_then(|_| self.mcp_whitebox_edit(a)).map(Into::into),
             "whitebox_info" => self.mcp_whitebox_info(a).map(Into::into),
-            "list_custom_types" => Ok(self.mcp_list_custom_types().into()),
             "grep_scripts" => self.mcp_grep(a).map(Into::into),
             "read_output" => Ok(self.mcp_read_output(a).into()),
             "screenshot" => Ok(Step::Wait(
@@ -193,7 +192,6 @@ impl Editor {
             "set_properties" => self.mcp_writable().and_then(|_| self.mcp_set_properties(a)).map(Into::into),
             "set_source" => self.mcp_writable().and_then(|_| self.mcp_set_source(a)).map(Into::into),
             "create_instance" => self.mcp_writable().and_then(|_| self.mcp_create(a)).map(Into::into),
-            "insert_custom_type" => self.mcp_writable().and_then(|_| self.mcp_insert_custom_type(a)).map(Into::into),
             "clone_instance" => self.mcp_writable().and_then(|_| self.mcp_clone(a)).map(Into::into),
             "delete_instances" => self.mcp_writable().and_then(|_| self.mcp_delete(a)).map(Into::into),
             "move_instance" => self.mcp_writable().and_then(|_| self.mcp_move(a)).map(Into::into),
@@ -998,55 +996,6 @@ impl Editor {
             return Err("The instance couldn't be made there".into());
         }
         Ok(ToolResult::json(&json!({ "path": tree::path(&self.game.doc, r), "id": tree::id(r) })))
-    }
-
-    fn mcp_list_custom_types(&self) -> ToolResult {
-        let defs = crate::custom_types::list(&self.game.doc);
-        let out: Vec<J> = defs
-            .iter()
-            .map(|d| {
-                json!({
-                    "id": d.id.clone(),
-                    "name": d.name.clone(),
-                    "description": d.description.clone(),
-                    "extends": d.extends.clone(),
-                    "backing_class": crate::custom_types::backing_class(&defs, &d.id),
-                    "icon": d.icon.clone(),
-                    "properties": d.properties.iter().map(|p| json!({
-                        "name": p.name.clone(),
-                        "value_type": p.value_type.clone(),
-                        "default": p.default.clone(),
-                        "category": p.category.clone(),
-                    })).collect::<Vec<_>>(),
-                })
-            })
-            .collect();
-        ToolResult::json(&json!({ "types": out }))
-    }
-
-    fn mcp_insert_custom_type(&mut self, a: &J) -> R<ToolResult> {
-        let want = req(a, "type")?;
-        let defs = crate::custom_types::list(&self.game.doc);
-        let def = defs
-            .iter()
-            .find(|d| d.id == want || d.name.eq_ignore_ascii_case(want))
-            .ok_or_else(|| format!("{want:?} isn't a registered custom type"))?;
-        let type_id = def.id.clone();
-        let backing = crate::custom_types::backing_class(&defs, &type_id).ok_or_else(|| format!("Custom type {type_id} has no backing class"))?;
-        let parent = match s(a, "parent") {
-            Some(p) => self.mcp_resolve(p)?,
-            None => self.game.doc.workspace().ok_or("no Workspace")?,
-        };
-        let r = self.insert_custom_type(&type_id, parent)?;
-        if self.game.doc.dom.get_by_ref(r).map(|i| i.parent()) != Some(parent) {
-            return Err("The custom instance couldn't be made there".into());
-        }
-        Ok(ToolResult::json(&json!({
-            "path": tree::path(&self.game.doc, r),
-            "id": tree::id(r),
-            "type": type_id,
-            "backing_class": backing,
-        })))
     }
 
     fn mcp_whitebox_target(&self, a: &J) -> R<Ref> {
