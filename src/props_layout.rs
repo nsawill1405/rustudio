@@ -259,7 +259,7 @@ mod tests {
             ("Surface", &["BackSurface", "BottomSurface", "FrontSurface", "LeftSurface", "RightSurface", "TopSurface"]),
         ]));
         assert_eq!(names("Model"), want(&[
-            ("Appearance", &["LevelOfDetail"]),
+            ("Appearance", &["ExplorerIconContent", "LevelOfDetail"]),
             ("Data", &["Archivable", "ClassName", "Name", "Parent", "UniqueId"]),
             ("Transform", &["Origin"]),
             ("Pivot", &["PrimaryPart", "Scale", "WorldPivot"]),
@@ -272,13 +272,14 @@ mod tests {
         ]));
         assert_eq!(names("ScreenGui"), want(&[
             ("Appearance", &["ClipToDeviceSafeArea", "SafeAreaCompatibility", "ScreenInsets"]),
-            ("Data", &["Archivable", "AbsolutePosition", "AbsoluteRotation", "AbsoluteSize", "ClassName", "DisplayOrder", "Enabled", "IgnoreGuiInset", "Name", "Parent", "ResetOnSpawn", "UniqueId", "ZIndexBehavior"]),
+            ("Data", &["Archivable", "AbsolutePosition", "AbsoluteRotation", "AbsoluteSize", "ClassName", "DisplayOrder", "Enabled", "IgnoreGuiInset", "InputSinkEnabled", "Name", "Parent", "ResetOnSpawn", "UniqueId", "ZIndexBehavior"]),
             ("Localization", &["AutoLocalize", "RootLocalizationTable"]),
             ("Selection", &["SelectionGroup"]),
         ]));
         assert_eq!(names("Lighting"), want(&[
-            ("Appearance", &["Ambient", "Brightness", "ColorShift_Bottom", "ColorShift_Top", "EnvironmentDiffuseScale", "EnvironmentSpecularScale", "GlobalShadows", "LightingStyle", "OutdoorAmbient", "PrioritizeLightingQuality", "ShadowSoftness"]),
+            ("Appearance", &["Ambient", "Brightness", "ColorShift_Bottom", "ColorShift_Top", "EnvironmentDiffuseScale", "EnvironmentSpecularScale", "GlobalShadows", "LightAttenuationMode", "LightingStyle", "OutdoorAmbient", "PrioritizeLightingQuality", "ShadowSoftness"]),
             ("Data", &["Archivable", "ClassName", "ClockTime", "GeographicLatitude", "Name", "Parent", "TimeOfDay", "UniqueId"]),
+            ("Ambient Occlusion", &["AmbientOcclusionIntensity"]),
             ("Exposure", &["ExposureCompensation"]),
             ("Fog", &["FogColor", "FogEnd", "FogStart"]),
         ]));
