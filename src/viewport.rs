@@ -2903,6 +2903,23 @@ impl Editor {
         if pressed {
             self.plugin_ui.press_taken = plugin_took;
         }
+        if pressed && self.whitebox.pick_face && self.game.play.is_none() {
+            if let Some(p) = ctx.input(|i| i.pointer.press_origin()).or(pointer) {
+                let target = self
+                    .game
+                    .doc
+                    .selection
+                    .iter()
+                    .copied()
+                    .find(|&r| crate::whitebox::is_whitebox(&self.game.doc, r));
+                if let Some(r) = target {
+                    if let Some(face) = self.whitebox_face_at(rect, p, r) {
+                        self.whitebox.face = face;
+                    }
+                }
+            }
+            self.whitebox.pick_face = false;
+        }
         let press_taken = self.plugin_ui.press_taken;
         if !held && !pressed {
             self.plugin_ui.press_taken = false;
@@ -2940,6 +2957,14 @@ impl Editor {
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.part_comments.cursor_mode = false;
+            ctx.request_repaint();
+        }
+        if self.whitebox.pick_face
+            && !ctx.egui_wants_keyboard_input()
+            && !self.plugin_ui.has_text_focus()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.whitebox.pick_face = false;
             ctx.request_repaint();
         }
         if self.weld_place.is_some()
@@ -4642,6 +4667,7 @@ impl Editor {
         // handles, rotation handle, AnchorPoint, snap/gap guides, rulers, and inline text).
         if !self.clean_view {
             self.draw_gui_gizmos(&ctx, &painter, rect, pointer);
+            self.draw_whitebox_overlay(&painter, rect);
         }
         if !self.clean_view && self.ui.addon_host.has_viewport_overlays() {
             self.ui.addon_host.render_viewport_overlays(
@@ -5025,6 +5051,82 @@ impl Editor {
                 cache.entries.remove(0);
             }
             cache.entries.push((key, edges, quick));
+        }
+    }
+
+    /// Exact face under a viewport position on a selected whitebox, matching
+    /// the polygon ids shown by `draw_whitebox_overlay` and used by the panel.
+    fn whitebox_face_at(&self, rect: Rect, p: Pos2, r: Ref) -> Option<usize> {
+        use rbx_dom_weak::types::Variant;
+        let ray = self.game.cam.ray(rect, p);
+        let sp = self.game.scene.get(r)?;
+        let (distance, hit_normal) = ray_scene_part(&self.game.doc, &ray, sp)?;
+        let Some(Variant::CFrame(cf)) = self.game.doc.prop(r, "CFrame") else { return None };
+        let mesh = crate::whitebox::editing_mesh(&self.game.doc, r).ok()?;
+        let xf = Xform::from_cframe(&cf);
+        let inv = xf.rot.transpose();
+        let local_hit = inv * (ray.at(distance) - xf.pos);
+        let local_normal = (inv * hit_normal).normalize_or_zero();
+        let mut best: Option<(f32, usize)> = None;
+        for face in 0..mesh.faces.len() {
+            let Ok(normal) = mesh.face_normal(face) else { continue };
+            let alignment = normal.dot(local_normal);
+            if alignment <= 0.5 || !mesh.face_contains(face, local_hit, 0.025).unwrap_or(false) {
+                continue;
+            }
+            let score = alignment;
+            if best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, face));
+            }
+        }
+        best.map(|(_, face)| face)
+    }
+
+    /// Labels editable whitebox face centroids with their polygon indices. The
+    /// numeric face id is what the Whitebox panel and MCP editing tools use.
+    fn draw_whitebox_overlay(&self, painter: &egui::Painter, rect: Rect) {
+        use rbx_dom_weak::types::Variant;
+        for &r in &self.game.doc.selection {
+            if !crate::whitebox::is_whitebox(&self.game.doc, r) {
+                continue;
+            }
+            let (Some(Variant::CFrame(cf)), Ok(mesh)) = (
+                self.game.doc.prop(r, "CFrame"),
+                crate::whitebox::editing_mesh(&self.game.doc, r),
+            ) else {
+                continue;
+            };
+            let xf = Xform::from_cframe(&cf);
+            for face in 0..mesh.faces.len() {
+                let Ok(centre) = mesh.face_centroid(face) else { continue };
+                let Ok(normal) = mesh.face_normal(face) else { continue };
+                let centre = xf.apply(centre);
+                let world_normal = xf.rot * normal;
+                if world_normal.dot(self.game.cam.pos - centre) <= 0.0 {
+                    continue;
+                }
+                let edge = centre + world_normal * 0.75;
+                let (Some(a), Some(b)) = (self.game.cam.project(rect, centre), self.game.cam.project(rect, edge)) else { continue };
+                painter.line_segment([a, b], Stroke::new(1.5, Color32::from_rgb(255, 170, 64)));
+                painter.circle_filled(a, 4.0, Color32::from_rgb(255, 170, 64));
+                let text = face.to_string();
+                for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                    painter.text(
+                        a + egui::vec2(dx + 7.0, dy - 7.0),
+                        egui::Align2::CENTER_CENTER,
+                        &text,
+                        egui::FontId::proportional(12.0),
+                        Color32::BLACK,
+                    );
+                }
+                painter.text(
+                    a + egui::vec2(7.0, -7.0),
+                    egui::Align2::CENTER_CENTER,
+                    text,
+                    egui::FontId::proportional(12.0),
+                    Color32::WHITE,
+                );
+            }
         }
     }
 

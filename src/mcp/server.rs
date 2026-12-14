@@ -469,7 +469,7 @@ fn instructions(info: &J) -> String {
          file_sync_status/file_sync_diff, edit, then save_roblox_place for a cloud place or save_place for a file. \
          Create/list cloud targets with list_experiences, list_experience_places, create_experience and create_place. \
          Import an existing cloud experience with import_experience (or open_roblox_place, then project_bootstrap). \
-         Join Team Create only when \
+         For whiteboxing, create and edit serializable editable unions with whitebox_create, whitebox_info and whitebox_edit; use extrude_face, inset_face, move_vertices and boolean cutters, then scan_z_fighting before handoff. Join Team Create only when \
          the person explicitly wants shared live editing; those edits reach collaborators \
          directly and do not produce a pull request. Committing, pushing and opening the PR happen outside rustudio.",
         info.get("pid").and_then(|p| p.as_u64()).unwrap_or(0)

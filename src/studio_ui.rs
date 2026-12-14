@@ -555,6 +555,7 @@ pub const WINDOW: &[M] = &[
     I("AI Assistant", "Ctrl+J", "panel_assistant"),
     I("Toolbox", "", "toolbox"),
     I("File Sync", "", "file_sync"),
+    I("Whitebox", "", "whitebox"),
     I("Properties", "", "panel_properties"),
     I("Explorer", "Alt+X", "panel_explorer"),
     I("Output", "", "panel_output"),

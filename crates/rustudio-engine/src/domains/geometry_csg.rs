@@ -63,6 +63,11 @@ impl Poly {
         let _ = Plane::from_points;
         Some(Poly { v, plane, color })
     }
+
+    pub fn normal(&self) -> DVec3 {
+        self.plane.n
+    }
+
     fn flip(&mut self) {
         self.v.reverse();
         self.plane.flip();
@@ -442,6 +447,13 @@ pub fn part_polys(shape: &Shape, xf: &Xform, size: Vec3, color: [f32; 3]) -> Vec
 }
 
 // ------------------------------------------------------------ output
+
+/// Returns copies with vertices welded and T-junction vertices inserted into
+/// the edges they lie on. CSG output needs this before triangle soup becomes
+/// render or collision geometry.
+pub fn close_polys(polys: &[Poly]) -> Vec<Poly> {
+    close_t_junctions(polys)
+}
 
 /// Triangles (world space) with their colour.
 pub fn triangles(polys: &[Poly]) -> Vec<([DVec3; 3], [f32; 3])> {
