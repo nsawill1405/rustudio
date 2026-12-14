@@ -83,15 +83,62 @@ pub struct CanvasFit {
     pub scale: f32,
 }
 
+/// ScrollingFrame multiplies canvas scale by its parent's content size,
+/// but truncates the scaled offsets to integer pixels (Studio 0.747).
+pub(crate) fn canvas_size(cs: [f32; 4], parent: [f32; 2], scale: f32) -> [f32; 2] {
+    [cs[0] * parent[0] + (cs[1] * scale).trunc(), cs[2] * parent[1] + (cs[3] * scale).trunc()]
+}
+
+/// Absolute canvas and window sizes read back through the far corner.
+pub(crate) fn extent_at(pos: f32, size: f32) -> f32 {
+    ((pos + size) - pos).abs()
+}
+
+/// A scrollbar cuts the frame after the first corner read. The window
+/// itself is read back through that same corner (including inverted axes).
+pub(crate) fn scroll_extents(pos: f32, frame: f32, bar: f32, canvas: f32, inset: bool) -> (f32, f32) {
+    let window = extent_at(pos, extent_at(pos, frame) - bar);
+    let canvas = if inset && canvas == frame - bar { window } else { extent_at(pos, canvas) };
+    (canvas, window)
+}
+
+/// Local origin inset and child basis, measured on scrolling frames in
+/// Studio. The two insets are rounded separately, so subtracting them is
+/// not interchangeable with using the canvas width directly.
+pub(crate) fn canvas_axis(
+    frame: f32, canvas: f32, inset_bar: Option<f32>, scroll: f32, scale: f32, density: f32,
+    leading: [f32; 2], trailing: [f32; 2],
+) -> (f32, f32) {
+    let inverse = scale.recip();
+    let offset = ((scroll * density).round() / density) * inverse;
+    let local = canvas * inverse;
+    let start = leading[0] * local + leading[1];
+    let end = trailing[0] * local + trailing[1];
+    let left = offset - start;
+    let far = inset_bar.map_or(local, |bar| frame - bar) - offset;
+    let right = far - end;
+    let basis = (frame + left) - (frame - right);
+    // Studio resolves the origin against the distance between the unpadded
+    // edges. Sizing above instead pads each edge before subtracting. The two
+    // orders differ at fractional scales, even when both edges are positive.
+    let shift = if basis < 0.0 {
+        right
+    } else if leading[0] != 0.0 {
+        let span = (frame + offset) - (frame - far);
+        (leading[0] * span + leading[1]) - offset
+    } else {
+        -left
+    };
+    (shift * scale, basis.abs())
+}
+
 impl GuiBox {
     /// The canvas a ScrollingFrame would get now with CanvasSize `cs`
     /// (scale x, offset x, scale y, offset y), at its last laid-out size.
     pub fn canvas_for(&self, cs: [f32; 4]) -> Option<[f32; 2]> {
         let f = self.canvas_fit?;
-        Some([
-            (cs[0] * f.basis[0] + cs[1] * f.scale).max(f.floor[0]),
-            (cs[2] * f.basis[1] + cs[3] * f.scale).max(f.floor[1]),
-        ])
+        let size = canvas_size(cs, f.basis, f.scale);
+        Some(std::array::from_fn(|i| extent_at(self.pos[i], size[i].max(f.floor[i]))))
     }
 }
 
@@ -250,7 +297,53 @@ impl Drop for ShareChannel {
 }
 
 /// Isolated StyleSheet-applied property values per instance Ref.
-pub type StyledPropMap = rustc_hash::FxHashMap<Ref, rustc_hash::FxHashMap<rbx_dom_weak::Ustr, Variant>>;
+pub type StyledPropMap = rustc_hash::FxHashMap<Ref, StyledNode>;
+
+#[derive(Clone, Default)]
+pub struct StyledNode {
+    values: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, Variant>,
+    // Detached UI components participate in layout and paint, not in the
+    // script-visible hierarchy. Real components are considered first.
+    modifiers: Vec<Ref>,
+    /// A detached component's own instance, as its host last synced: Play's
+    /// presentation mirror copies the DataModel's tree only, so the walk
+    /// reads a component it lacks (a StyleSheet's `::UIListLayout`, ...)
+    /// from here (`modifier_class`, `eff_prop`).
+    detached: Option<Arc<rbx_dom_weak::Instance>>,
+}
+
+impl StyledNode {
+    fn is_empty(&self) -> bool {
+        self.values.is_empty() && self.modifiers.is_empty() && self.detached.is_none()
+    }
+}
+
+pub(crate) fn with_style_modifiers<T>(d: &Document, host: Ref, f: impl FnOnce(&[Ref]) -> T) -> T {
+    ACTIVE_STYLED.with(|cell| {
+        let snap = cell.borrow();
+        let node = snap.as_ref().filter(|(id, _, _)| *id == d.id).and_then(|(_, _, map)| map.get(&host));
+        f(node.map_or(&[], |n| n.modifiers.as_slice()))
+    })
+}
+
+/// The detached style component `r` as its host last synced it, when `d`
+/// has no instance `r` (Play's presentation mirror).
+fn with_detached<T>(d: &Document, r: Ref, f: impl FnOnce(&rbx_dom_weak::Instance) -> T) -> Option<T> {
+    if d.dom.get_by_ref(r).is_some() {
+        return None;
+    }
+    ACTIVE_STYLED.with(|cell| {
+        let snap = cell.borrow();
+        let (id, _, map) = snap.as_ref()?;
+        (*id == d.id).then_some(())?;
+        map.get(&r)?.detached.as_deref().map(f)
+    })
+}
+
+/// The class of `r`, a child or a detached style component of a GUI object.
+pub(crate) fn modifier_class(d: &Document, r: Ref) -> Option<rbx_dom_weak::Ustr> {
+    d.class_of(r).or_else(|| with_detached(d, r, |i| i.class))
+}
 
 static STYLED_REV: [std::sync::atomic::AtomicU64; 3] = [
     std::sync::atomic::AtomicU64::new(0),
@@ -373,9 +466,10 @@ pub(crate) fn update_styled_props(
     doc_id: u64,
     sets: &[(Ref, rbx_dom_weak::Ustr, Variant)],
     dels: &[(Ref, Option<rbx_dom_weak::Ustr>)],
+    modifiers: Vec<(Ref, Vec<(Ref, rbx_dom_weak::Instance)>)>,
 ) {
     use std::sync::atomic::Ordering;
-    if sets.is_empty() && dels.is_empty() {
+    if sets.is_empty() && dels.is_empty() && modifiers.is_empty() {
         return;
     }
     let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
@@ -383,22 +477,44 @@ pub(crate) fn update_styled_props(
     let entry = sh.styled_by_doc.entry(doc_id).or_default();
     let map = Arc::make_mut(entry);
     for &(r, key) in dels {
-        match key {
-            Some(k) => {
-                if let Some(m) = map.get_mut(&r) {
-                    m.remove(&k);
-                    if m.is_empty() {
-                        map.remove(&r);
-                    }
+        if let Some(m) = map.get_mut(&r) {
+            // (all its values, or one; its components stay with their host)
+            match key {
+                Some(k) => {
+                    m.values.remove(&k);
                 }
+                None => m.values.clear(),
             }
-            None => {
+            if m.is_empty() {
                 map.remove(&r);
             }
         }
     }
     for (r, k, v) in sets {
-        map.entry(*r).or_default().insert(*k, v.clone());
+        map.entry(*r).or_default().values.insert(*k, v.clone());
+    }
+    for (host, components) in modifiers {
+        let refs: Vec<Ref> = components.iter().map(|(c, _)| *c).collect();
+        let old = map.get_mut(&host).map(|m| std::mem::replace(&mut m.modifiers, refs.clone())).unwrap_or_default();
+        // (a component the host no longer has is forgotten)
+        for gone in old.into_iter().filter(|c| !refs.contains(c)) {
+            if let Some(m) = map.get_mut(&gone) {
+                m.detached = None;
+                if m.is_empty() {
+                    map.remove(&gone);
+                }
+            }
+        }
+        for (c, inst) in components {
+            map.entry(c).or_default().detached = Some(Arc::new(inst));
+        }
+        if refs.is_empty() {
+            if map.get(&host).is_some_and(StyledNode::is_empty) {
+                map.remove(&host);
+            }
+        } else {
+            map.entry(host).or_default().modifiers = refs;
+        }
     }
     let doc_has = !map.is_empty();
     let doc_snap = if doc_has {
@@ -494,37 +610,59 @@ fn own_prop_overrides(inst: &rbx_dom_weak::Instance, name: &str) -> bool {
 /// property is unset or at its class default.
 #[inline]
 pub(crate) fn styled_override(d: &Document, r: Ref, name: &str) -> Option<Variant> {
+    match styled_read(d, r, name) {
+        Styled::Value(v) => Some(v),
+        _ => None,
+    }
+}
+
+/// What `styled_read` found for a property.
+enum Styled {
+    /// The StyleSheet's value.
+    Value(Variant),
+    /// A detached style component the document lacks: its own value.
+    Own(Option<Variant>),
+    /// Nothing styled: the document's own property.
+    Doc,
+}
+
+fn styled_read(d: &Document, r: Ref, name: &str) -> Styled {
     ACTIVE_STYLED.with(|cell| {
         let borrow = cell.borrow();
-        let (doc_id, _, map) = borrow.as_ref()?;
-        if *doc_id != d.id {
-            return None;
+        let Some((doc_id, _, map)) = borrow.as_ref() else { return Styled::Doc };
+        let Some(node) = map.get(&r).filter(|_| *doc_id == d.id) else { return Styled::Doc };
+        let key = rbx_dom_weak::Ustr::from_existing(name);
+        let styled_v = key.and_then(|k| node.values.get(&k)).or_else(|| {
+            styled_content_twin(name)
+                .and_then(rbx_dom_weak::Ustr::from_existing)
+                .and_then(|k| node.values.get(&k))
+        });
+        let (inst, own) = match d.dom.get_by_ref(r) {
+            Some(inst) => (inst, false),
+            None => match node.detached.as_deref() {
+                Some(inst) => (inst, true),
+                None => return Styled::Doc,
+            },
+        };
+        match styled_v {
+            Some(v) if !own_prop_overrides(inst, name) => Styled::Value(v.clone()),
+            _ if own => Styled::Own(key.and_then(|k| inst.properties.get(&k).cloned())),
+            _ => Styled::Doc,
         }
-        let props = map.get(&r)?;
-        let styled_v = rbx_dom_weak::Ustr::from_existing(name)
-            .and_then(|k| props.get(&k))
-            .or_else(|| {
-                styled_content_twin(name)
-                    .and_then(rbx_dom_weak::Ustr::from_existing)
-                    .and_then(|k| props.get(&k))
-            })?;
-        let inst = d.dom.get_by_ref(r)?;
-        if own_prop_overrides(inst, name) {
-            return None;
-        }
-        Some(styled_v.clone())
     })
 }
 
 /// Effective property read for GUI layout & painting: returns the StyleSheet
 /// styled value when active and not overridden by a non-default own property,
-/// otherwise falls back to `d.prop(r, name)`.
+/// otherwise falls back to `d.prop(r, name)` (for a detached style component
+/// the document lacks, its own value as its host last synced).
 #[inline]
 pub(crate) fn eff_prop(d: &Document, r: Ref, name: &str) -> Option<Variant> {
-    if let Some(v) = styled_override(d, r, name) {
-        return Some(v);
+    match styled_read(d, r, name) {
+        Styled::Value(v) => Some(v),
+        Styled::Own(v) => v,
+        Styled::Doc => d.prop(r, name),
     }
-    d.prop(r, name)
 }
 
 /// Whether `(r, name)` has either an explicit DOM property or an active styled value.
@@ -1092,6 +1230,21 @@ pub struct Gui {
     /// document (an image still loading, a caret, particles, the 3D view
     /// behind a UIBlur…): that GUI is walked again next frame.
     no_cache: Option<&'static str>,
+    /// The last `family` lookup stood in egui's default font for a face still
+    /// loading or not usable until the next pass: what text it lays out is
+    /// drawn this frame but not measured for scripts (`Walk::text`).
+    face_pending: bool,
+    /// AutomaticSize objects whose children pushed them past the size they
+    /// measured them at, with that size: their children lay out against it
+    /// (gui_walk.rs `AutoText::note_base`, taken by `Walk::object`).
+    auto_bases: HashMap<Ref, egui::Vec2>,
+    /// Exact sizes of the items a layout placed this walk (`Walk::place_children`),
+    /// for their AbsoluteSize: a rect's max − min loses float32 bits.
+    laid_sizes: HashMap<Ref, egui::Vec2>,
+    /// Sizes text children keep from their AutomaticSize X parent's measure
+    /// this walk, (width, height) (gui_walk.rs `Sizer::text_child_extent`,
+    /// `Sizer::list_item_in_room`).
+    carries: HashMap<Ref, [Option<f32>; 2]>,
     /// Images the current walk drew without (still downloading, decoding,
     /// or waiting for a decode slot), with the object that asked for each.
     walk_waits: Vec<(String, Ref)>,
@@ -1237,9 +1390,13 @@ fn children(d: &Document, r: Ref) -> Vec<Ref> {
 }
 
 /// The first enabled child of a class (UI modifiers).
-fn child_of_class(d: &Document, r: Ref, class: &str) -> Option<Ref> {
-    d.dom.get_by_ref(r)?.children().iter().copied()
-        .find(|c| d.class_of(*c).is_some_and(|k| k == class) && boolp(d, *c, "Enabled", true))
+pub(crate) fn child_of_class(d: &Document, r: Ref, class: &str) -> Option<Ref> {
+    let enabled = |&c: &Ref| d.class_of(c).is_some_and(|k| k == class) && boolp(d, c, "Enabled", true);
+    // (a detached style component may be missing from `d`: Play's
+    // presentation mirror, `modifier_class`)
+    let styled = |&c: &Ref| modifier_class(d, c).is_some_and(|k| k == class) && boolp(d, c, "Enabled", true);
+    d.dom.get_by_ref(r)?.children().iter().copied().find(enabled)
+        .or_else(|| with_style_modifiers(d, r, |mods| mods.iter().copied().find(styled)))
 }
 
 fn name_of(d: &Document, r: Ref) -> String {
@@ -3402,13 +3559,16 @@ impl Gui {
     }
 
     /// The egui family for a font (Studio's file for the nearest available
-    /// face); egui's default font until the file has been added (next frame).
+    /// face); egui's default font until the file has been added (next frame),
+    /// with `face_pending` set while that default stands in for a face that
+    /// is loading or being added.
     fn family(
         &mut self,
         ctx: &egui::Context,
         store: &mut AssetStore,
         font: &(String, u32, bool),
     ) -> FontFamily {
+        self.face_pending = false;
         // face_file stats every face's file: once per face, not per text
         // object per frame (60 µs each, most of Place B's GUI walk). A face
         // not here yet is looked for again a second later.
@@ -3440,7 +3600,10 @@ impl Gui {
         if let Some(name) = self.fonts.get(&path) {
             let fam = FontFamily::Name(name.clone().into());
             let ready = ctx.fonts(|f| f.definitions().families.contains_key(&fam));
-            if !ready { self.no_cache = Some("font not ready"); }
+            if !ready {
+                self.no_cache = Some("font not ready");
+                self.face_pending = true;
+            }
             return if ready { fam } else { FontFamily::Proportional };
         }
         if self.fonts_failed.contains(&path) {
@@ -3450,6 +3613,7 @@ impl Gui {
             Fetch::Ready(b) => b,
             Fetch::Pending => {
                 self.no_cache = Some("font loading");
+                self.face_pending = true;
                 return FontFamily::Proportional;
             }
             Fetch::Unavailable(_) => {
@@ -3461,6 +3625,7 @@ impl Gui {
         };
         let name = format!("rbx:{path}");
         register_font_ligatures(&name, &bytes);
+        register_face_bytes(&name, &bytes);
         let family = FontFamily::Name(name.clone().into());
         ctx.add_font(egui::epaint::text::FontInsert::new(
             &name,
@@ -3488,6 +3653,7 @@ impl Gui {
         text_fonts_changed();
         // (the face is used from the next frame)
         self.no_cache = Some("font added");
+        self.face_pending = true;
         FontFamily::Proportional
     }
 
@@ -5517,6 +5683,71 @@ fn register_font_ligatures(family_name: &str, bytes: &[u8]) {
     guard.get_or_insert_with(HashMap::new).insert(family_name.to_string(), ligs);
 }
 
+/// Font bytes of the faces `Gui::family` added, by family name, for their
+/// ellipsis' hinted advance (`hinted_ellipsis_px`).
+static FACE_BYTES: std::sync::Mutex<Option<HashMap<String, Arc<Vec<u8>>>>> = std::sync::Mutex::new(None);
+/// `hinted_ellipsis_px` by family name and whole device px text size.
+static HINTED_ELLIPSIS: std::sync::Mutex<Option<HashMap<(String, i64), Option<f32>>>> = std::sync::Mutex::new(None);
+
+fn register_face_bytes(family_name: &str, bytes: &Arc<Vec<u8>>) {
+    let mut guard = FACE_BYTES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert(family_name.to_string(), bytes.clone());
+}
+
+/// How many whole device px TextTruncate's ellipsis advances by in `family`
+/// at text size `ts` (logical px). Roblox draws whole-pixel text, and the
+/// ellipsis advances by FreeType's hinted advance rather than its rounded
+/// one (RUR native/src/engine/text/layout.rs `TextEngine::ellipsis`:
+/// SourceSansPro at 30 px is 24 px where the advance rounds to 23; with it,
+/// truncated = the kept word's TextBounds + this advance in 159 of 159
+/// samples of data/studio/whole/ellipsis-1x.json). None for a face this has
+/// no bytes of or without U+2026: the caller's rounded advance then.
+pub(crate) fn hinted_ellipsis_px(family: &FontFamily, ts: f32, ppp: f32) -> Option<f32> {
+    let FontFamily::Name(name) = family else { return None };
+    // (the whole px size epaint lays Studio text out at, `studio_pixel_size`)
+    let px = ((ts * ppp + 1e-3).floor() as i64).max(1);
+    let key = (name.to_string(), px);
+    if let Some(found) = HINTED_ELLIPSIS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
+        return *found;
+    }
+    let bytes = FACE_BYTES.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(name.as_ref())?.clone();
+    let advance = hinted_ellipsis(&bytes, px);
+    HINTED_ELLIPSIS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, advance);
+    advance
+}
+
+/// The hinted advance of a font's U+2026 at whole px size `px`, loaded as a
+/// Roblox client loads glyphs (RUR native/src/glyphs/r_interface_glyph.c): a
+/// size of px + 1 over the hhea line height (ascender − descender + line
+/// gap), FreeType's default hinting (the font's own TrueType bytecode), and
+/// the auto-hinter for TrueType outlines without bytecode (no fpgm, or
+/// maxSizeOfInstructions 0).
+fn hinted_ellipsis(bytes: &[u8], px: i64) -> Option<f32> {
+    use skrifa::outline::pen::NullPen;
+    use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, SmoothMode, Target};
+    use skrifa::raw::{types::Tag, TableProvider};
+    use skrifa::{instance::LocationRef, instance::Size, FontRef, MetadataProvider};
+    let font = FontRef::new(bytes).ok()?;
+    let glyph = font.charmap().map(0x2026u32)?;
+    let hhea = font.hhea().ok()?;
+    let height = f64::from(hhea.ascender().to_i16()) - f64::from(hhea.descender().to_i16()) + f64::from(hhea.line_gap().to_i16());
+    if height <= 0.0 {
+        return None;
+    }
+    let ppem = ((px + 1) as f64 * f64::from(font.head().ok()?.units_per_em()) / height) as f32;
+    let bytecode = font.table_data(Tag::new(b"fpgm")).is_some()
+        && font.maxp().ok().and_then(|m| m.max_size_of_instructions()).unwrap_or(0) > 0;
+    let engine = if font.table_data(Tag::new(b"glyf")).is_some() && !bytecode { Engine::Auto(None) } else { Engine::Interpreter };
+    let options = HintingOptions {
+        engine,
+        target: Target::Smooth { mode: SmoothMode::Normal, symmetric_rendering: true, preserve_linear_metrics: false },
+    };
+    let outlines = font.outline_glyphs();
+    let instance = HintingInstance::new(&outlines, Size::new(ppem), LocationRef::default(), options).ok()?;
+    let metrics = outlines.get(glyph)?.draw(DrawSettings::hinted(&instance, false), &mut NullPen).ok()?;
+    metrics.advance_width.map(f32::round)
+}
+
 pub(super) fn apply_font_ligatures<'a>(family: &FontFamily, text: &'a str) -> Cow<'a, str> {
     let FontFamily::Name(name) = family else { return Cow::Borrowed(text) };
     let guard = FONT_LIGATURES.lock().unwrap_or_else(|e| e.into_inner());
@@ -5595,6 +5826,7 @@ impl StandaloneFonts {
         }
         let name = format!("rbx:local:{id}");
         register_font_ligatures(&name, &bytes);
+        register_face_bytes(&name, &std::sync::Arc::new(bytes.clone()));
         let fam = FontFamily::Name(name.clone().into());
         self.defs.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
         let mut chain = Vec::with_capacity(1 + self.fallback_keys.len());
@@ -5659,6 +5891,7 @@ fn build_measure_job(
             let shaped = apply_font_ligatures(fam, &run.text);
             let mut f = egui::TextFormat::simple(egui::FontId::new(rs * *em, fam.clone()), Color32::WHITE);
             f.studio_text_size = Some(rs);
+            f.studio_advance = Some(walk::text_advance());
             f.line_height = Some(rs * line_height);
             job.append(shaped.as_ref(), 0.0, f);
         }
@@ -5667,6 +5900,7 @@ fn build_measure_job(
         let shaped = apply_font_ligatures(&fam, text);
         let mut f = egui::TextFormat::simple(egui::FontId::new(ts * em, fam), Color32::WHITE);
         f.studio_text_size = Some(ts);
+        f.studio_advance = Some(walk::text_advance());
         f.line_height = Some(ts * line_height);
         job.append(shaped.as_ref(), 0.0, f);
     }
@@ -5674,6 +5908,52 @@ fn build_measure_job(
     job.keep_trailing_whitespace = true;
     job.round_output_to_gui = false;
     (job, has_custom_size)
+}
+
+/// A read's text layout (TextBounds, AutomaticSize, TextService) outside the
+/// walk: `text` as `build_measure_job` builds it, in the face the walk drew
+/// `font` with, else in Studio's own face for it loaded for reads
+/// (`StandaloneFonts`: a label whose font the walk has not drawn yet, read
+/// right after its FontFace was set, measured in a stand-in face before:
+/// RUR's tools/studio/measure-text.luau reads every font that way once
+/// GetTextBoundsAsync has loaded it), else in the walk's default face. At
+/// the walk's pixels per point (1 before any GUI frame). Also returns
+/// whether a rich run sets its own size. None with no face at all.
+fn read_layout(
+    text: &str,
+    ts: f32,
+    line_height: f32,
+    scale: f32,
+    legacy_scale: f32,
+    wrap: f32,
+    rich: bool,
+    font: &FaceKey,
+) -> Option<(Arc<egui::Galley>, bool)> {
+    if let Some((ctx, base_fam, base_em)) = exact_text_face(font) {
+        let (job, custom) = build_measure_job(
+            text, ts, line_height, scale, legacy_scale, wrap, rich, font,
+            |fk| exact_text_face(fk).map(|(_, f, e)| (f, e)).unwrap_or_else(|| (base_fam.clone(), base_em)),
+        );
+        return Some((measured_layout(ctx, job), custom));
+    }
+    {
+        let ppp = TEXT_CTX.get().map_or(1.0, |c| c.pixels_per_point());
+        let mut guard = STANDALONE_FONTS.lock().unwrap_or_else(|e| e.into_inner());
+        let sf = guard.get_or_insert_with(StandaloneFonts::new);
+        if let Some(base_fam) = sf.ensure_face(font) {
+            let (job, custom) = build_measure_job(
+                text, ts, line_height, scale, legacy_scale, wrap, rich, font,
+                |fk| (sf.ensure_face(fk).unwrap_or_else(|| base_fam.clone()), 1.0),
+            );
+            return Some((sf.fonts.with_pixels_per_point(ppp).layout_job(job), custom));
+        }
+    }
+    let (ctx, family, em) = text_face(font)?;
+    let (job, custom) = build_measure_job(
+        text, ts, line_height, scale, legacy_scale, wrap, rich, font,
+        |fk| exact_text_face(fk).map(|(_, f, e)| (f, e)).unwrap_or_else(|| (family.clone(), em)),
+    );
+    Some((measured_layout(ctx, job), custom))
 }
 
 /// Measures `text` for TextService:GetTextSize / GetTextBoundsAsync using the
@@ -5684,37 +5964,9 @@ pub fn measure_text_string(text: &str, text_size: f32, font: &FaceKey, frame_w: 
     if text.is_empty() || (rich && content_text(text).is_empty()) {
         return [0.0, ts.ceil()];
     }
-    let wrap = if frame_w > 0.0 && frame_w.is_finite() { frame_w } else { f32::INFINITY };
-    // Prefer an exact face already registered in the GUI walk (covers cloud fonts).
-    if let Some((ctx, base_fam, base_em)) = exact_text_face(font) {
-        let (job, has_custom_size) = build_measure_job(
-            text, ts, 1.0, 1.0, legacy_scale, wrap, rich, font,
-            |fk| exact_text_face(fk).map(|(_, f, e)| (f, e)).unwrap_or_else(|| (base_fam.clone(), base_em)),
-        );
-        let g = measured_layout(ctx, job);
-        let h = if has_custom_size { g.rect.height().ceil() } else { walk::text_rows_height(g.rows.len(), ts, 1.0).ceil() };
-        return [g.rect.width().ceil(), h];
-    }
-    // Load the exact Studio local font face on demand (also works before the first GUI frame).
-    {
-        let mut guard = STANDALONE_FONTS.lock().unwrap_or_else(|e| e.into_inner());
-        let sf = guard.get_or_insert_with(StandaloneFonts::new);
-        if let Some(base_fam) = sf.ensure_face(font) {
-            let (job, has_custom_size) = build_measure_job(
-                text, ts, 1.0, 1.0, legacy_scale, wrap, rich, font,
-                |fk| (sf.ensure_face(fk).unwrap_or_else(|| base_fam.clone()), 1.0),
-            );
-            let g = sf.fonts.with_pixels_per_point(1.0).layout_job(job);
-            let h = if has_custom_size { g.rect.height().ceil() } else { walk::text_rows_height(g.rows.len(), ts, 1.0).ceil() };
-            return [g.rect.width().ceil(), h];
-        }
-    }
-    if let Some((ctx, family, em)) = text_face(font) {
-        let (job, has_custom_size) = build_measure_job(
-            text, ts, 1.0, 1.0, legacy_scale, wrap, rich, font,
-            |_| (family.clone(), em),
-        );
-        let g = measured_layout(ctx, job);
+    let ppp = TEXT_CTX.get().map_or(1.0, |c| c.pixels_per_point());
+    let wrap = if frame_w > 0.0 && frame_w.is_finite() { walk::wrap_width(frame_w, rich, ppp) } else { f32::INFINITY };
+    if let Some((g, has_custom_size)) = read_layout(text, ts, 1.0, 1.0, legacy_scale, wrap, rich, font) {
         let h = if has_custom_size { g.rect.height().ceil() } else { walk::text_rows_height(g.rows.len(), ts, 1.0).ceil() };
         return [g.rect.width().ceil(), h];
     }
@@ -5873,24 +6125,14 @@ pub(super) fn note_text_pass(ctx: &egui::Context) {
 /// reading it right after the object appeared (the title templates'
 /// EmitterSize scripts) gets the text's size, not a guess. Measured like the
 /// walk does (TextScaled fitted to the box, wrapping, UITextSizeConstraint),
-/// with the face the walk last used for this font, else the default face.
-/// None before the GUI has drawn any text.
+/// in the face `read_layout` picks (the walk's for this font, else Studio's
+/// own, else the default face), at the walk's pixels per point (1 before
+/// any frame: Studio lays text out for a read whether or not anything drew
+/// it, REE gui_layout_text). None with no face at all.
 pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> Option<[f32; 2]> {
     let _styled = enter_styled(d.id);
-    let ctx = TEXT_CTX.get()?;
+    let ppp = TEXT_CTX.get().map_or(1.0, |c| c.pixels_per_point());
     let font = font_of(d, r);
-    let (family, em) = {
-        let m = TEXT_FACES.lock().unwrap_or_else(|e| e.into_inner());
-        let m = m.as_ref()?;
-        match m.get(&font) {
-            Some(f) => f.clone(),
-            None => m
-                .iter()
-                .find(|(_, (f, _))| *f == FontFamily::Proportional)
-                .or_else(|| m.iter().next())
-                .map(|(_, f)| f.clone())?,
-        }
-    };
     let text = text_prop(d, r, "Text");
     let rich = boolp(d, r, "RichText", false);
     let wrapped = boolp(d, r, "TextWrapped", false);
@@ -5898,49 +6140,58 @@ pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> O
     let line_height = num(d, r, "LineHeight", 1.0);
     let tsc = child_of_class(d, r, "UITextSizeConstraint");
     let legacy_scale = legacy_text_scale(&font);
-    let mut ts = num(d, r, "TextSize", 14.0) * ui_scale * legacy_scale;
+    let mut ts = walk::scaled_text_size(num(d, r, "TextSize", 14.0), ui_scale);
     if !scaled {
         if let Some(c) = tsc {
-            ts = walk::constrain_font_size(ts, num(d, c, "MinTextSize", 1.0) * ui_scale, num(d, c, "MaxTextSize", 100.0) * ui_scale);
+            let (lo, hi) = walk::text_size_bounds(d, c);
+            ts = ts.clamp(lo, hi);
         }
     }
+    ts = walk::device_text_size(ts, legacy_scale, ppp);
     if text.is_empty() || (rich && content_text(&text).is_empty()) {
         return Some([0.0, ts]);
     }
     let layout = |ts: f32, wrap: bool| {
-        let max_w = if wrap { size[0].max(1.0) } else { f32::INFINITY };
-        let (job, has_custom_size) = build_measure_job(
-            &text, ts, line_height, ui_scale, legacy_scale, max_w, rich, &font,
-            |fk| exact_text_face(fk).map(|(_, f, e)| (f, e)).unwrap_or_else(|| (family.clone(), em)),
-        );
-        (measured_layout(ctx, job), has_custom_size)
+        let max_w = if wrap { walk::wrap_width(size[0].max(1.0), rich && !scaled, ppp) } else { f32::INFINITY };
+        read_layout(&text, ts, line_height, ui_scale, legacy_scale, max_w, rich, &font)
     };
     if scaled {
-        let max = tsc.map(|c| num(d, c, "MaxTextSize", 100.0)).unwrap_or(100.0).min(100.0) * ui_scale.max(1.0);
+        let max = tsc.map_or(100.0 * ui_scale.max(1.0), |c| walk::text_size_bounds(d, c).1.min(100.0));
         let mut lo = 1i32;
         let mut hi = (max.floor().max(1.0) as i32) + 1;
         while lo + 1 < hi {
             let mid = (lo + hi) / 2;
-            let (g, _) = layout(mid as f32, true);
+            let (g, _) = layout(mid as f32, true)?;
             let h = walk::text_rows_height(g.rows.len(), mid as f32, line_height);
-            if !walk::has_mid_word_break(&g) && g.size().x <= size[0] + 0.5 && h <= size[1] + 0.5 {
+            if !walk::has_mid_word_break(&g) && g.size().x <= walk::wrap_width(size[0], false, ppp) && h <= size[1] + 0.5 {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
-        ts = lo as f32;
-        if let Some(c) = tsc {
-            ts = ts.max(num(d, c, "MinTextSize", 1.0) * ui_scale);
-        }
+        let least = tsc.map_or(lo as f32, |c| (lo as f32).max(walk::text_size_bounds(d, c).0));
+        ts = walk::device_text_size(least, 1.0, ppp);
     }
-    let (g, has_custom_size) = layout(ts, wrapped || scaled);
+    let (g, has_custom_size) = layout(ts, wrapped || scaled)?;
     let h = if has_custom_size && (line_height - 1.0).abs() < 1e-4 {
-        g.rect.height().ceil()
+        g.rect.height()
     } else {
         walk::text_rows_height(g.rows.len(), ts, line_height)
     };
-    Some([g.rect.width().ceil(), h])
+    let mut w = g.rect.width();
+    // TextTruncate AtEnd on an unwrapped plain line: the cut the walk draws.
+    if !wrapped && !scaled && !rich && !text.contains('\n') && enum_u32(eff_prop(d, r, "TextTruncate")) == Some(1) {
+        if let Some((dots, _)) = read_layout("\u{2026}", ts, line_height, ui_scale, legacy_scale, f32::INFINITY, false, &font) {
+            let ellipsis = dots.job.sections.first().map_or((dots.rect.width() * ppp).round(), |s| walk::ellipsis_px(&s.format, dots.rect.width(), ppp));
+            match walk::at_end_cut(&g, ellipsis, size[0], ppp) {
+                Some(c) => w = c.width,
+                // (a box narrower than the ellipsis shows nothing)
+                None if (size[0].max(0.0) * ppp).floor() < ellipsis && w > size[0] => w = 0.0,
+                None => {}
+            }
+        }
+    }
+    Some([walk::text_bound(w), walk::text_bound(h)])
 }
 
 /// Exact face registered by the GUI walk for `font`.
@@ -5968,11 +6219,34 @@ fn text_face(font: &FaceKey) -> Option<(&'static egui::Context, FontFamily, f32)
     Some((ctx, family, em))
 }
 
+thread_local! {
+    static TEXT_UNMEASURED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Text measures as nothing in reads until the guard drops: a play server
+/// lays its GUI out without measuring text (REE server gui_server "text 80
+/// 10 ... automatic 0 0 @ 5 100 0 0"; `runtime::server_gui`).
+pub(crate) fn text_unmeasured() -> TextUnmeasured {
+    TextUnmeasured(TEXT_UNMEASURED.with(|c| c.replace(true)))
+}
+
+pub(crate) struct TextUnmeasured(bool);
+
+impl Drop for TextUnmeasured {
+    fn drop(&mut self) {
+        let was = self.0;
+        TEXT_UNMEASURED.with(|c| c.set(was));
+    }
+}
+
 /// `Walk::measure_text` outside the walk, with the walk's faces.
 struct FaceText;
 
 impl walk::AutoText for FaceText {
-    fn measure_text(&mut self, d: &Document, r: Ref, wrap: f32, scale: f32) -> egui::Vec2 {
+    fn measure_text(&mut self, d: &Document, r: Ref, wrap: f32, scale: f32, clip: f32) -> egui::Vec2 {
+        if TEXT_UNMEASURED.with(|c| c.get()) {
+            return egui::Vec2::ZERO;
+        }
         let mut text = text_prop(d, r, "Text");
         if text.is_empty() && d.class_of(r).is_some_and(|c| c == "TextBox") {
             text = text_prop(d, r, "PlaceholderText");
@@ -5980,30 +6254,27 @@ impl walk::AutoText for FaceText {
         let rich = boolp(d, r, "RichText", false);
         let font = font_of(d, r);
         let legacy_scale = legacy_text_scale(&font);
-        let mut size = num(d, r, "TextSize", 14.0) * scale * legacy_scale;
+        let mut size = walk::scaled_text_size(num(d, r, "TextSize", 14.0), scale);
         if let Some(c) = child_of_class(d, r, "UITextSizeConstraint") {
-            size = walk::constrain_font_size(
-                size,
-                num(d, c, "MinTextSize", 1.0) * scale,
-                num(d, c, "MaxTextSize", 100.0) * scale,
-            );
+            let (lo, hi) = walk::text_size_bounds(d, c);
+            size = size.clamp(lo, hi);
         }
+        let ppp = TEXT_CTX.get().map_or(1.0, |c| c.pixels_per_point());
+        let size = walk::device_text_size(size, legacy_scale, ppp);
         if text.is_empty() || (rich && content_text(&text).is_empty()) {
             return egui::vec2(0.0, size);
         }
-        let Some((ctx, family, em)) = text_face(&font) else { return egui::vec2(0.0, size) };
         let lh = num(d, r, "LineHeight", 1.0);
-        let (job, has_custom_size) = build_measure_job(
-            &text, size, lh, scale, legacy_scale, wrap.max(1.0), rich, &font,
-            |fk| exact_text_face(fk).map(|(_, f, e)| (f, e)).unwrap_or_else(|| (family.clone(), em)),
-        );
-        let g = measured_layout(ctx, job);
-        let h = if has_custom_size && (lh - 1.0).abs() < 1e-4 {
-            g.rect.height().ceil()
-        } else {
-            walk::text_rows_height(g.rows.len(), size, lh)
+        let clip = if rich || !boolp(d, r, "TextWrapped", false) { f32::INFINITY } else { clip };
+        let Some((g, has_custom_size)) = read_layout(&text, size, lh, scale, legacy_scale, walk::wrap_width(wrap.max(1.0), rich, ppp), rich, &font) else {
+            return egui::vec2(0.0, size);
         };
-        egui::vec2(g.rect.width().ceil(), h)
+        let h = if has_custom_size && (lh - 1.0).abs() < 1e-4 {
+            g.rect.height()
+        } else {
+            walk::text_rows_height(walk::shown_rows(g.rows.len(), size, lh, clip), size, lh)
+        };
+        egui::vec2(walk::text_bound(g.rect.width()), walk::text_bound(h))
     }
 }
 
@@ -6030,7 +6301,11 @@ pub(crate) fn layout_slots(
         abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: parent, rec: Vec::new(),
         replaying: 0, table_cells: HashMap::new(),
     };
-    let slots = walk.place_children(parent, rect, scale, true);
+    // (the content's local size, as the walk carries it, where the document
+    // gives it; else at scale 1 the content's size: lists and grids are laid
+    // out in float32 in it as the walk lays them out, `place_children`)
+    let basis = walk::read_content_basis(d, parent).or_else(|| (scale == 1.0).then_some(rect.size()));
+    let slots = walk.place_children(parent, rect, scale, true, basis);
     (slots, walk.boxes)
 }
 
@@ -6038,7 +6313,7 @@ pub(crate) fn layout_slots(
 pub(crate) fn grow_axes(d: &Document, r: Ref, size: [f32; 2], scale: f32, auto: u32, room: f32) -> [f32; 2] {
     let _styled = enter_styled(d.id);
     let mut sizer = walk::Sizer::new(d, FaceText);
-    let c = sizer.content_size_in(r, egui::vec2(size[0], size[1]), scale, auto, 0, room);
+    let c = sizer.content_size_in(r, egui::vec2(size[0], size[1]), scale, auto, 0, egui::vec2(room, f32::INFINITY));
     [
         if auto & 1 != 0 { size[0].max(c.x) } else { size[0] },
         if auto & 2 != 0 { size[1].max(c.y) } else { size[1] },
@@ -6107,6 +6382,17 @@ mod ui_fix_tests {
     use rbx_dom_weak::types::{Color3, ColorSequence, ColorSequenceKeypoint, NumberSequence, NumberSequenceKeypoint};
 
     #[test]
+    fn scrolling_frame_resolves_padding_origin_and_length_from_separate_edges() {
+        // Measured child origin under UIScale and fractional scroll at 1x, 1.5x and 2x.
+        for (density, y) in [(1.0, 286.154663), (1.5, 286.154663), (2.0, 286.654663)] {
+            let (shift, _) = canvas_axis(42.9, 223.79849, None, 21.71, 0.885, density, [0.029, 0.0], [0.0; 2]);
+            assert_eq!(301.66449 + shift, y);
+        }
+        let (_, width) = canvas_axis(102.2, 506.36002, None, 31.1, 1.3, 1.5, [0.031, 7.0], [0.0; 2]);
+        assert_eq!(width * 1.3, 481.5628357);
+    }
+
+    #[test]
     fn styled_by_doc_isolates_concurrent_documents() {
         let mut doc_a = Document::new_place();
         let mut doc_b = Document::new_place();
@@ -6116,8 +6402,8 @@ mod ui_fix_tests {
         let col_a = Variant::Color3(Color3::new(0.1, 0.2, 0.3));
         let col_b = Variant::Color3(Color3::new(0.8, 0.7, 0.6));
 
-        update_styled_props(doc_a.id, &[(frame_a, key, col_a.clone())], &[]);
-        update_styled_props(doc_b.id, &[(frame_b, key, col_b.clone())], &[]);
+        update_styled_props(doc_a.id, &[(frame_a, key, col_a.clone())], &[], Vec::new());
+        update_styled_props(doc_b.id, &[(frame_b, key, col_b.clone())], &[], Vec::new());
 
         {
             let _ga = enter_styled(doc_a.id);

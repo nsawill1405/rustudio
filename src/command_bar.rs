@@ -210,7 +210,7 @@ impl CommandBarPlugin {
             return;
         }
         self.initialized = true;
-        if interactive && std::env::var_os("RUSTUDIO_DETERMINISTIC").is_none() {
+        if interactive && !rustudio_core::deterministic() {
             let path = Self::default_state_path();
             let loaded = load_state(&path);
             self.open = loaded.open;

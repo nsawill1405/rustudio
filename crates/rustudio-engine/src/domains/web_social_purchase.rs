@@ -488,23 +488,37 @@ function module.methods.BindReceiptHandler(service,kind,callback,filter)
 end
 for method,kind in names do
     module.methods[method]=function(service,player,id)
-        if not ctx.isplayer(player) then
-            if method=='PromptPremiumPurchase' and player~=nil then error('First argument to PromptPremiumPurchase must be a Player',0) end
-            error('Argument 1 missing or nil',2)
-        end
-        if kind=='RobloxSubscription' then
-            if method=='PromptRobloxSubscriptionPurchase' and player.UserId<1 then
-                (ctx.warn or warn)('MarketplaceService:promptRobloxSubscriptionPurchase() was called on a guest, please use this call only on players with an account.');return
+        if kind=='Subscription' then
+            if id==nil then error('Argument 2 missing or nil',0) end
+            if type(id)~='string' then
+                if type(id)=='number' then id=tostring(id)
+                else
+                    __rs_warn_string_param(id,2)
+                    id=tostring(id)
+                end
             end
-            local islocal
-            if ctx.islocal then islocal=ctx.islocal(player) else islocal=ctx.server() or player==game:GetService('Players').LocalPlayer end
-            if not ctx.server() and not islocal then
-                if method=='PromptPremiumPurchase' then error('Can only call PromptPremiumPurchase from LocalScript on the local player',0) end
-                error('Can only call PromptRobloxSubscriptionPurchase from LocalScript on the local player',0)
-            end
-        elseif kind=='Subscription' then
-            if type(id)~='string' then error('Argument 2 missing or nil',2) end
+            if player==nil then error('First argument to PromptSubscriptionPurchase must be a player',0) end
+            if typeof(player)~='Instance' then error('Unable to cast value to Object',0) end
+            if not ctx.isplayer(player) then error('First argument to PromptSubscriptionPurchase must be a player',0) end
+            if not string.match(id,'^EXP%-') then error('Invalid SubscriptionId',0) end
         else
+            if not ctx.isplayer(player) then
+                if method=='PromptPremiumPurchase' and player~=nil then error('First argument to PromptPremiumPurchase must be a Player',0) end
+                error('Argument 1 missing or nil',2)
+            end
+            if kind=='RobloxSubscription' then
+                if method=='PromptRobloxSubscriptionPurchase' and player.UserId<1 then
+                    (ctx.warn or warn)('MarketplaceService:promptRobloxSubscriptionPurchase() was called on a guest, please use this call only on players with an account.');return
+                end
+                local islocal
+                if ctx.islocal then islocal=ctx.islocal(player) else islocal=ctx.server() or player==game:GetService('Players').LocalPlayer end
+                if not ctx.server() and not islocal then
+                    if method=='PromptPremiumPurchase' then error('Can only call PromptPremiumPurchase from LocalScript on the local player',0) end
+                    error('Can only call PromptRobloxSubscriptionPurchase from LocalScript on the local player',0)
+                end
+            end
+        end
+        if kind~='Subscription' and kind~='RobloxSubscription' then
             id=tonumber(id)
             if not id then error('Argument 2 missing or nil',2) end
             if id<=0 then

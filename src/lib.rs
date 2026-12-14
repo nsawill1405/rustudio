@@ -50,6 +50,15 @@ pub mod app;
 mod viewport_fullscreen;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_loop;
+#[cfg(not(target_arch = "wasm32"))]
+mod present_pacing;
+#[cfg(not(target_arch = "wasm32"))]
+mod present_trace;
+#[cfg(target_arch = "wasm32")]
+mod present_trace {
+    /// (the web build has no native frame timeline)
+    pub fn mark(_: &'static str) {}
+}
 pub use rustudio_player::{account, asset_report, emote_wheel, game, game_view, keys, offscreen, run_harness, player_app, play};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod frame_watchdog;
@@ -204,6 +213,10 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        with --bench). Silent unless --audio. Hides Play Core UI
                        (topbar, leaderboard, chat) by default unless --show-core-ui
                        or RUSTUDIO_SHOW_CORE_UI=1. With --no-ui or --play-only only
+  --device-scale S     with --headless: draw at device pixel scale S (1.5, 2, ...)
+                       as a Roblox client on a HiDPI display: --window WxH stays
+                       the logical view the GUI lays out in (and --click / --ldrag
+                       positions are in it), frames and shots are W*S x H*S px
   --show-core-ui       show Play Core UI (topbar, leaderboard, chat, backpack)
   --no-core-ui         hide Play Core UI while keeping game UI (PlayerGui) visible
   --no-render          --headless with no GPU at all: scripts, physics, sound
@@ -839,6 +852,7 @@ pub fn run() -> eframe::Result<()> {
     let mut portrait = false;
     let mut headless = false;
     let mut no_render = false;
+    let mut device_scale: Option<f32> = None;
     let mut show_core_ui: Option<bool> = None;
     let mut seconds_given = false;
     let mut fixed_dt: Option<f64> = None;
@@ -1023,6 +1037,16 @@ pub fn run() -> eframe::Result<()> {
                 device = Some(id);
             }
             "--portrait" => portrait = true,
+            "--device-scale" => {
+                let v = args.next().unwrap_or_default();
+                match offscreen::parse_device_scale(&v) {
+                    Some(s) => device_scale = Some(s),
+                    None => {
+                        eprintln!("--device-scale: can't read {v:?} (a scale above 0, at most 8: 1.5, 2)");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--seconds" => {
                 seconds = args.next().and_then(|s| s.parse().ok()).unwrap_or(seconds);
                 seconds_given = true;
@@ -1294,6 +1318,10 @@ pub fn run() -> eframe::Result<()> {
         eprintln!("--headless / --no-render: only with --no-ui (or --play-only); the editor's own UI needs a window");
         std::process::exit(2);
     }
+    if device_scale.is_some() && !headless {
+        eprintln!("--device-scale: only with --headless or --no-render (a window takes its display's scale)");
+        std::process::exit(2);
+    }
     if no_ui && (selftest.is_some() || ui_shots.is_some()) {
         eprintln!("--no-ui: --self-test and --ui-shots drive the editor's UI; run them without --no-ui");
         std::process::exit(2);
@@ -1446,7 +1474,12 @@ pub fn run() -> eframe::Result<()> {
         let code = offscreen::run(
             wgpu_options,
             // (RUSTUDIO_HEADLESS_HZ paces a bench too: frame work at a display's rate)
-            offscreen::Options { size: px, render: !no_render, paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some() },
+            offscreen::Options {
+                size: px,
+                render: !no_render,
+                paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some(),
+                scale: device_scale.unwrap_or(1.0),
+            },
             move |ctx, rs| app::RustudioApp::new_in(ctx, rs, None, open, harness, demo),
             app::RustudioApp::frame,
         );

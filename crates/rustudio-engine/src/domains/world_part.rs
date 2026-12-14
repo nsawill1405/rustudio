@@ -57,6 +57,8 @@ struct JointRec {
     /// Joint class union rank (adapted from roblox-engine-emulator src/world/joints.rs).
     rank: u8,
     mechanical: Option<u8>,
+    /// A rigid JointInstance: in its parts' `attached` lists while active.
+    unjoined: bool,
 }
 
 /// Parts, the rigid joints between them and the assemblies they form. Kept
@@ -72,8 +74,25 @@ pub struct Graph {
     free: Vec<usize>,
     /// Part → parts it is rigidly joined to directly (one entry per joint).
     rigid: HashMap<Ref, Vec<Ref>>,
-    /// Part → active joints and constraints naming it (GetJoints).
+    /// Part → active joints and constraints naming it (GetJoints): the
+    /// one-attachment constraints in a front section of their own, as many
+    /// as `singles` counts.
     joints: HashMap<Ref, Vec<Ref>>,
+    singles: HashMap<Ref, usize>,
+    /// Part → its active rigid JointInstances, kept as `joints` is, in the
+    /// order Workspace:UnjoinFromOutsiders takes them out.
+    attached: HashMap<Ref, Vec<Ref>>,
+    /// Joints that left their lists since the last update (taken out of
+    /// every world, disabled, re-pointed) even if they are back as they were:
+    /// they go to their lists' ends again (REE unjoin_from_outsiders "list
+    /// x1 out and back -> ok  x3,x2,x1").
+    relist: HashSet<Ref>,
+    /// Parts that left their world since the last update (even if back):
+    /// their joints leave their lists in the lists' order and come back in
+    /// the reverse of it (REE unjoin_from_outsiders "list of 4, A to
+    /// ReplicatedStorage and back -> ok  x4,x3,x2,x1"; a move within the
+    /// world keeps them: "moved A into a Folder of the Workspace").
+    left: HashSet<Ref>,
     /// Part → every joint in `recs` referencing this part (active or inactive).
     watch: HashMap<Ref, Vec<Ref>>,
     roots: Vec<(Ref, bool)>,
@@ -94,9 +113,12 @@ pub struct Graph {
     next_stamp: u64,
     part_stamp: HashMap<Ref, u64>,
     joint_stamp: HashMap<Ref, u64>,
+    /// Per-joint age (stamped when the graph first sees it, never renewed):
+    /// the order several joints claim one unanchored part in.
+    joint_age: HashMap<Ref, u64>,
     /// Part → its own mass (`part_mass`), kept until the part changes (its
     /// CFrame and velocities aside) or moves in the tree.
-    masses: std::cell::RefCell<HashMap<Ref, rustudio_physics::physics::PMass>>,
+    masses: std::cell::RefCell<HashMap<Ref, rustudio_physics::solver::mass::PartMass>>,
 }
 
 /// Property changes that leave a part's own mass as it was.
@@ -146,40 +168,51 @@ fn world_root_of(d: &Document, r: Ref) -> Option<Ref> {
 }
 
 /// WorldRoot that a joint/constraint belongs to: its enclosing WorldRoot, or
-/// `Workspace` when parented inside `JointsService` (matching Roblox).
+/// `Workspace` when a JointInstance is parented inside `JointsService`.
 fn joint_world_root(d: &Document, r: Ref) -> Option<Ref> {
-    let mut cur = d.dom.get_by_ref(r)?.parent();
+    let joint = d.dom.get_by_ref(r)?;
+    let mut cur = joint.parent();
     while cur.is_some() {
         let inst = d.dom.get_by_ref(cur)?;
         if doc::is_a(inst.class.as_str(), "WorldRoot") {
             return Some(cur);
         }
         if inst.class.as_str() == "JointsService" {
-            return d.workspace();
+            return works_in_joints_service(joint.class.as_str()).then(|| d.workspace()).flatten();
         }
         cur = inst.parent();
     }
     None
 }
 
+/// Whether a joint of `class` in JointsService links parts of the Workspace:
+/// a JointInstance (Weld, Snap, Glue, Motor6D...) does, a WeldConstraint or a
+/// constraint does nothing there (REE tools/parity/expected/assembly_roots.txt:
+/// "where Weld ws-js", "where WeldConstraint ws-js"; part_connected.txt "wc-in-js").
+fn works_in_joints_service(class: &str) -> bool {
+    doc::is_a(class, "JointInstance")
+}
+
 /// Joint class priority for multi-anchor claiming and spanning-tree selection
-/// (adapted from roblox-engine-emulator src/world/joints.rs).
+/// (adapted from roblox-engine-emulator src/world/joints.rs). The JointInstance
+/// welds share one rank: the later-made one wins between them (REE
+/// tools/parity/expected/assembly_roots.txt "k Weld-ManualWeld U=B").
 fn union_rank(class: &str) -> u8 {
     match class {
-        "Weld" => 0,
-        "ManualWeld" | "Snap" | "Glue" | "ManualGlue" => 1,
-        "RigidConstraint" => 2,
-        "WeldConstraint" => 3,
-        "Motor" => 4,
-        "Motor6D" => 5,
-        "AnimationConstraint" => 6,
-        _ => 7,
+        "Weld" | "ManualWeld" | "Snap" | "Glue" | "ManualGlue" => 0,
+        "RigidConstraint" => 1,
+        "WeldConstraint" => 2,
+        "Motor" => 3,
+        "Motor6D" => 4,
+        "AnimationConstraint" => 5,
+        _ => 6,
     }
 }
 
 /// What joint `r` (of `kind` 2 or 3, inside a WorldRoot or JointsService) adds now.
 fn joint_rec(d: &Document, wr: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
     let mut rec = JointRec { rank: union_rank(class), ..Default::default() };
+    let single = kind == 3 && one_ended(d, r, class);
     let pair = if kind == 2 {
         (refp(d, r, "Part0"), refp(d, r, "Part1"))
     } else {
@@ -189,7 +222,8 @@ fn joint_rec(d: &Document, wr: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
             }
         }
         let pp = |k: &str| refp(d, r, k).and_then(|a| rustudio_core::body::attachment_part(d, a));
-        (pp("Attachment0"), pp("Attachment1"))
+        let a0 = pp("Attachment0");
+        (a0, if single { a0 } else { pp("Attachment1") })
     };
     if let Some(a) = pair.0 {
         rec.watched.push(a);
@@ -201,7 +235,7 @@ fn joint_rec(d: &Document, wr: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
     }
     if let (Some(a), Some(b)) = pair {
         let kinematic_ac = class == "AnimationConstraint" && boolp(d, r, "IsKinematic", false);
-        let active_endpoints = a != b
+        let active_endpoints = (a != b || single)
             && rustudio_core::body::joint_enabled(d, r)
             && is_part(d, a)
             && is_part(d, b)
@@ -209,8 +243,11 @@ fn joint_rec(d: &Document, wr: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
             && world_root_of(d, b) == Some(wr);
         if active_endpoints {
             rec.named.push(a);
-            rec.named.push(b);
+            if b != a {
+                rec.named.push(b);
+            }
             if rigid_joint(class) || kinematic_ac {
+                rec.unjoined = b != a && doc::is_a(class, "JointInstance");
                 rec.link = Some((a, b));
                 if !(anchored(d, a) && anchored(d, b)) {
                     rec.edge = Some((a, b));
@@ -221,6 +258,33 @@ fn joint_rec(d: &Document, wr: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
         }
     }
     rec
+}
+
+/// Whether constraint `r` acts on its Attachment0's part alone, so its part
+/// lists it with no other end: a force or torque with no Attachment1, a
+/// velocity not relative to Attachment1, an alignment in OneAttachment mode
+/// (REE tools/parity/expected/part_connected.txt "one-attachment").
+fn one_ended(d: &Document, r: Ref, class: &str) -> bool {
+    let mode = |k: &str| rustudio_render::scene::enum_u32(d.prop(r, k));
+    match class {
+        "VectorForce" | "Torque" => refp(d, r, "Attachment1").is_none(),
+        // ActuatorRelativeTo: Attachment1 = 1 (World, the default, = 2).
+        "AngularVelocity" | "LinearVelocity" => mode("RelativeTo") != Some(1),
+        // OneAttachment = 0 (TwoAttachment, the default, = 1).
+        "AlignPosition" | "AlignOrientation" => mode("Mode") == Some(0),
+        _ => false,
+    }
+}
+
+fn swap_remove_one(map: &mut HashMap<Ref, Vec<Ref>>, k: Ref, v: Ref) {
+    if let Some(list) = map.get_mut(&k) {
+        if let Some(i) = list.iter().position(|x| *x == v) {
+            list.swap_remove(i);
+        }
+        if list.is_empty() {
+            map.remove(&k);
+        }
+    }
 }
 
 fn remove_one(map: &mut HashMap<Ref, Vec<Ref>>, k: Ref, v: Ref) {
@@ -340,42 +404,43 @@ fn build(d: &Document) -> Graph {
     // Iterative DFS tracking the active WorldRoot (Workspace, WorldModel, or
     // JointsService -> Workspace) so we skip parent-chain walks and avoid
     // stamping parts outside any WorldRoot (e.g. CorePackages / ServerStorage).
-    let mut stack: Vec<(Ref, Option<Ref>)> = Vec::with_capacity(256);
-    stack.push((d.dom.root_ref(), None));
-    while let Some((r, active_wr)) = stack.pop() {
+    let mut stack: Vec<(Ref, Option<Ref>, bool)> = Vec::with_capacity(256);
+    stack.push((d.dom.root_ref(), None, false));
+    while let Some((r, active_wr, in_js)) = stack.pop() {
         let Some(inst) = d.dom.get_by_ref(r) else { continue };
         let class = inst.class;
         let cstr = class.as_str();
         if active_wr.is_none() && cstr == "CorePackages" {
             continue;
         }
-        let next_wr = if cstr == "Workspace" || cstr == "WorldModel" {
-            Some(r)
+        let (next_wr, next_js) = if cstr == "Workspace" || cstr == "WorldModel" {
+            (Some(r), false)
         } else if cstr == "JointsService" {
-            ws
+            (ws, true)
         } else {
-            active_wr
+            (active_wr, in_js)
         };
         if let Some(wr) = active_wr {
             let kind = *kinds.entry(class).or_insert_with(|| kind_of(cstr));
             if kind == 1 {
                 g.next_stamp += 1;
                 g.part_stamp.insert(r, g.next_stamp);
-            } else if kind >= 2 {
+            } else if kind >= 2 && (!in_js || works_in_joints_service(cstr)) {
                 let rec = joint_rec(d, wr, r, kind, cstr);
                 g.next_stamp += 1;
                 g.joint_stamp.insert(r, g.next_stamp);
+                g.joint_age.insert(r, g.next_stamp);
                 if let Some((a, b)) = rec.edge {
                     g.best.entry(a).or_insert(r);
                     g.best.entry(b).or_insert(r);
                     edges.push((a, b));
                 }
-                g.add_rec(r, rec);
+                g.add_rec(r, rec, false);
             }
         }
         let children = inst.children();
         for &c in children.iter().rev() {
-            stack.push((c, next_wr));
+            stack.push((c, next_wr, next_js));
         }
     }
     // single-part assemblies: the lookups' fallback, so they get no entry.
@@ -482,9 +547,28 @@ impl Graph {
         self.group.get(&r).is_some_and(|gi| self.groups[*gi].len() > 1)
     }
 
-    fn add_rec(&mut self, r: Ref, rec: JointRec) {
-        for p in &rec.named {
-            self.joints.entry(*p).or_default().push(r);
+    /// Lists `rec`, its joint `r` going to the end of its parts' lists (a
+    /// one-attachment constraint to the end of its part's front section),
+    /// unless it `kept` its places.
+    fn add_rec(&mut self, r: Ref, rec: JointRec, kept: bool) {
+        if !kept {
+            if let [p] = rec.named[..] {
+                let count = self.singles.entry(p).or_default();
+                let list = self.joints.entry(p).or_default();
+                list.push(r);
+                let end = list.len() - 1;
+                list.swap(*count, end);
+                *count += 1;
+            } else {
+                for p in &rec.named {
+                    self.joints.entry(*p).or_default().push(r);
+                }
+            }
+            if rec.unjoined {
+                for p in &rec.named {
+                    self.attached.entry(*p).or_default().push(r);
+                }
+            }
         }
         for p in &rec.watched {
             self.watch.entry(*p).or_default().push(r);
@@ -502,13 +586,43 @@ impl Graph {
         self.recs.insert(r, rec);
     }
 
-    fn remove_rec(&mut self, r: Ref) -> Option<JointRec> {
+    /// Unlists joint `r`, unless it `keeps` its places in its parts' lists.
+    fn remove_rec(&mut self, r: Ref, keeps: bool) -> Option<JointRec> {
         let rec = self.recs.remove(&r)?;
         if rec.mechanical.is_some() {
             self.mechanical.remove(&r);
         }
-        for p in &rec.named {
-            remove_one(&mut self.joints, *p, r);
+        if keeps {
+        } else if let [p] = rec.named[..] {
+            // (a one-attachment constraint: the front section's last takes
+            // its place, then the list's last that one's: REE listed.rs
+            // "In V2,T4,R3,H1,S5, removing V2 leaves T4,S5,R3,H1")
+            if let Some(list) = self.joints.get_mut(&p) {
+                if let Some(mut slot) = list.iter().position(|x| *x == r) {
+                    let count = self.singles.get_mut(&p).expect("a listed one-attachment constraint");
+                    *count -= 1;
+                    if slot != *count {
+                        list.swap(slot, *count);
+                        slot = *count;
+                    }
+                    if *count == 0 {
+                        self.singles.remove(&p);
+                    }
+                    list.swap_remove(slot);
+                }
+                if list.is_empty() {
+                    self.joints.remove(&p);
+                }
+            }
+        } else {
+            for p in &rec.named {
+                // (a part's list: the last joint takes the place of one that
+                // leaves, REE part_joint_lists "weld1-off joints AC,...")
+                swap_remove_one(&mut self.joints, *p, r);
+                if rec.unjoined {
+                    swap_remove_one(&mut self.attached, *p, r);
+                }
+            }
         }
         for p in &rec.watched {
             remove_one(&mut self.watch, *p, r);
@@ -565,7 +679,7 @@ impl Graph {
                 let Some(rec) = self.recs.get(&j) else { continue };
                 let Some((a, b)) = rec.edge else { continue };
                 let (Some(&ia), Some(&ib)) = (index.get(&a), index.get(&b)) else { continue };
-                let st = self.joint_stamp.get(&j).copied().unwrap_or(0);
+                let st = self.joint_age.get(&j).or_else(|| self.joint_stamp.get(&j)).copied().unwrap_or(0);
                 order.push((rec.rank, std::cmp::Reverse(st), ia, ib));
             }
         }
@@ -589,19 +703,24 @@ impl Graph {
 
     /// Notes what a change to `x` can affect: joints to look at again, parts
     /// whose assembly (or its root) to redo.
-    fn touch(&self, d: &Document, x: Ref, dj: &mut HashSet<Ref>, dp: &mut HashSet<Ref>) {
+    fn touch(&self, d: &Document, x: Ref, dj: &mut HashSet<Ref>, order: &mut Vec<Ref>, dp: &mut HashSet<Ref>) {
+        let mut note = |j: Ref| {
+            if dj.insert(j) {
+                order.push(j);
+            }
+        };
         if self.recs.contains_key(&x) || d.class_of(x).is_some_and(|c| joint_class(c.as_str())) {
-            dj.insert(x);
+            note(x);
         }
         if let Some(js) = self.att.get(&x) {
-            dj.extend(js.iter().copied());
+            js.iter().copied().for_each(&mut note);
         }
         if let Some(js) = self.joints.get(&x) {
-            dj.extend(js.iter().copied());
+            js.iter().copied().for_each(&mut note);
             dp.insert(x);
         }
         if let Some(js) = self.watch.get(&x) {
-            dj.extend(js.iter().copied());
+            js.iter().copied().for_each(&mut note);
             dp.insert(x);
         }
         if self.group.contains_key(&x) {
@@ -612,7 +731,18 @@ impl Graph {
     /// touch are read again, only the assemblies those change are redone.
     fn update(&mut self, d: &Document, marks: &[doc::Mark]) {
         let mut dj: HashSet<Ref> = HashSet::new();
+        // The same joints in the order the marks reached them: they link, and
+        // join their parts' GetJoints lists, in that order on every run (REE
+        // tools/parity/expected/assembly_roots.txt "many-js": the last of several
+        // welds made before their part entered claims it).
+        let mut dj_order: Vec<Ref> = Vec::new();
         let mut dp: HashSet<Ref> = HashSet::new();
+        // Parts that left their world: their joints leave their lists and
+        // come back, where a joint that moved alone keeps its places
+        // (part_joint_lists "weld7-js", "a-out-in"); the stretches of
+        // `dj_order` their lists gave, which come back reversed.
+        let moved_parts: HashSet<Ref> = std::mem::take(&mut self.left);
+        let mut reversed: Vec<(usize, usize)> = Vec::new();
         let touching = rustudio_core::bench::scope("jg_touch");
         for m in marks {
             match *m {
@@ -622,7 +752,10 @@ impl Graph {
                         self.masses.get_mut().remove(&r);
                     }
                     if structural_prop(n) {
-                        self.touch(d, r, &mut dj, &mut dp);
+                        if matches!(n, "Part0" | "Part1" | "Enabled" | "Attachment0" | "Attachment1" | "IsKinematic") {
+                            self.relist.insert(r);
+                        }
+                        self.touch(d, r, &mut dj, &mut dj_order, &mut dp);
                     } else if (n == "Size" || n == "Name") && (self.in_multi(r) || self.joints.contains_key(&r)) {
                         // the root pick weighs each joined part's largest face,
                         // and its name (HumanoidRootPart, Torso)
@@ -643,7 +776,11 @@ impl Graph {
                         self.next_stamp += 1;
                         self.part_stamp.insert(r, self.next_stamp);
                     }
-                    self.touch(d, r, &mut dj, &mut dp);
+                    let at = dj_order.len();
+                    self.touch(d, r, &mut dj, &mut dj_order, &mut dp);
+                    if moved_parts.contains(&r) {
+                        reversed.push((at, dj_order.len()));
+                    }
                     for x in d.subtree(r) {
                         if d.class_of(x).is_some_and(|c| doc::is_a(c.as_str(), "BasePart"))
                             && !self.part_stamp.contains_key(&x)
@@ -651,7 +788,11 @@ impl Graph {
                             self.next_stamp += 1;
                             self.part_stamp.insert(x, self.next_stamp);
                         }
-                        self.touch(d, x, &mut dj, &mut dp);
+                        let at = dj_order.len();
+                        self.touch(d, x, &mut dj, &mut dj_order, &mut dp);
+                        if moved_parts.contains(&x) {
+                            reversed.push((at, dj_order.len()));
+                        }
                     }
                 }
             }
@@ -676,18 +817,48 @@ impl Graph {
             (None, None) => true,
             _ => false,
         };
-        for &j in &dj {
-            let old = self.remove_rec(j).and_then(|old| old.edge);
+        // (every joint leaves its parts' lists first, then they come back:
+        // the joints of a part that left and came back go in again in the
+        // reverse of its list's order, REE unjoin_from_outsiders "list of 4,
+        // A to ReplicatedStorage and back -> ok  x4,x3,x2,x1")
+        let mut redo: Vec<(Ref, Option<(Ref, Ref)>, Option<JointRec>, bool)> = Vec::with_capacity(dj_order.len());
+        for &j in &dj_order {
+            let made = d.dom.get_by_ref(j).and_then(|inst| {
+                let kind = kind_of(inst.class.as_str());
+                (kind >= 2).then(|| joint_world_root(d, j).map(|wr| joint_rec(d, wr, j, kind, inst.class.as_str()))).flatten()
+            });
+            let kept = !self.relist.contains(&j)
+                && made.as_ref().zip(self.recs.get(&j)).is_some_and(|(new, old)| {
+                    new.named == old.named && !new.named.iter().any(|p| moved_parts.contains(p))
+                });
+            let old = self.remove_rec(j, kept).and_then(|old| old.edge);
             if let Some((a, b)) = old {
                 dp.insert(a);
                 dp.insert(b);
             }
+            redo.push((j, old, made, kept));
+        }
+        self.relist.clear();
+        for &(a, b) in &reversed {
+            redo[a..b].reverse();
+        }
+        for (j, old, made, kept) in redo {
             let mut new = None;
             if let Some(inst) = d.dom.get_by_ref(j) {
                 let kind = kind_of(inst.class.as_str());
                 if kind >= 2 {
-                    if let Some(wr) = joint_world_root(d, j) {
-                        let rec = joint_rec(d, wr, j, kind, inst.class.as_str());
+                    // A joint's place among several claiming one part is its
+                    // age: stamped when first seen (made and given its parts,
+                    // in a world or not), kept as it is re-pointed, moved or
+                    // given a Part1 later (REE tools/parity/expected/assembly_roots.txt:
+                    // "fan-parented", "fan-part1"). Its place in a part's
+                    // walk is renewed as it links anew (part_connected.txt
+                    // "parent-order").
+                    if !self.joint_age.contains_key(&j) {
+                        self.next_stamp += 1;
+                        self.joint_age.insert(j, self.next_stamp);
+                    }
+                    if let Some(rec) = made {
                         new = rec.edge;
                         if let Some((a, b)) = rec.edge {
                             dp.insert(a);
@@ -697,7 +868,7 @@ impl Graph {
                             self.next_stamp += 1;
                             self.joint_stamp.insert(j, self.next_stamp);
                         }
-                        self.add_rec(j, rec);
+                        self.add_rec(j, rec, kept);
                     }
                 }
             }
@@ -1167,11 +1338,11 @@ impl Graph {
                 (anchored(d, p), k.0, k.1, k.2, k.3)
             })
             .collect();
+        // (parts alike in anchoring, priority and size rank alike: their
+        // joints go newer first, not by the parts' age; REE part_trees
+        // "prio-sq3 ... inactive BX", "far-tri2 ... inactive CA")
         let better = |a: &(bool, bool, i32, f32, u64), b: &(bool, bool, i32, f32, u64)| {
-            (a.0, a.1, a.2)
-                .cmp(&(b.0, b.1, b.2))
-                .then_with(|| a.3.total_cmp(&b.3))
-                .then_with(|| a.4.cmp(&b.4))
+            (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then_with(|| a.3.total_cmp(&b.3))
         };
         let mut edges: Vec<(Ref, u8, u64, usize, usize, usize)> = Vec::new();
         let mut taken: HashSet<Ref> = HashSet::new();
@@ -1235,12 +1406,11 @@ impl Graph {
             return if recursive { Vec::new() } else { vec![part] };
         }
         if !recursive {
+            // The part, then the other part of each joint that links it, once a
+            // joint (two welds between A and B list B twice: REE
+            // tools/parity/expected/part_connected.txt "double").
             let mut found = vec![part];
-            for (_, other, _, _) in self.linking_entries(part) {
-                if !found.contains(&other) {
-                    found.push(other);
-                }
-            }
+            found.extend(self.linking_entries(part).into_iter().map(|(_, other, _, _)| other));
             return found;
         }
         let mut lists: HashMap<Ref, Vec<(Ref, Ref, u8, u64)>> = HashMap::new();
@@ -1364,8 +1534,13 @@ impl Graph {
 }
 
 /// Offset-bearing rigid joints whose pose changes synchronously on property edits.
+/// A joint whose parts its join, Enabled and part writes place at once: a
+/// rigid JointInstance, a RigidConstraint, and a kinematic
+/// AnimationConstraint (one that is not links nothing: its graph record
+/// has no edge to pose; REE animation_constraints "joined root R active
+/// true placed true", "enabled now true").
 pub(crate) fn poses_immediately(class: &str) -> bool {
-    rigid_joint(class) && (doc::is_a(class, "JointInstance") || class == "RigidConstraint")
+    rigid_joint(class) && (doc::is_a(class, "JointInstance") || class == "RigidConstraint") || class == "AnimationConstraint"
 }
 
 #[derive(Clone, Copy)]
@@ -1588,7 +1763,14 @@ fn pose_walk(
                 // Only Motor / Motor6D carry a stepped Transform / CurrentAngle between
                 // C0 and C1; rigid Weld / Snap / Glue joints always satisfy Part1 = Part0 * C0 * C1^-1.
                 let is_motor = d.class_of(*j).is_some_and(|c| matches!(c.as_str(), "Motor" | "Motor6D"));
+                // (a kinematic AnimationConstraint places its parts through
+                // its Transform: REE animation_constraints "enabled now true")
+                let posed = d.class_of(*j).is_some_and(|c| c == "AnimationConstraint");
                 let offset = match edit {
+                    JointPoseEdit::Activate if posed => {
+                        let t = xf(d, *j, "Transform").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+                        cf_mul(&cf_mul(&c0, &t), &cf_inv(&c1))
+                    }
                     JointPoseEdit::Activate => cf_mul(&c0, &cf_inv(&c1)),
                     JointPoseEdit::C0(old) if is_motor => cf_mul(&cf_mul(&c0, &cf_inv(old)), &relative(a, b)),
                     JointPoseEdit::C1(old) if is_motor => cf_mul(&relative(a, b), &cf_mul(old, &cf_inv(&c1))),
@@ -1788,6 +1970,19 @@ fn eff_mass(d: &Document, g: &Graph, r: Ref) -> f32 {
 }
 
 /// Assembly mass, centre of mass (world) and world inertia about it.
+fn cached_part_mass(d: &Document, r: Ref) -> rustudio_physics::solver::mass::PartMass {
+    if let Some(pm) = rustudio_physics::physics::studio_part_mass(d, r) {
+        pm
+    } else {
+        let pm = rustudio_physics::physics::part_mass(d, r);
+        rustudio_physics::solver::mass::PartMass {
+            mass: pm.mass,
+            com: pm.com,
+            i: [pm.inertia.x, 0.0, 0.0, 0.0, pm.inertia.y, 0.0, 0.0, 0.0, pm.inertia.z],
+        }
+    }
+}
+
 pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
     with_graph(d, |g| {
         let parts = g.assembly(r);
@@ -1804,7 +1999,7 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
             let pm = match masses.get(p) {
                 Some(pm) => *pm,
                 None => {
-                    let pm = rustudio_physics::physics::part_mass(d, *p);
+                    let pm = cached_part_mass(d, *p);
                     // Worked out every time: a character's mesh Head (it
                     // weighs its mesh, which may still be loading) and an
                     // accessory's Handle (weightless while a Humanoid is
@@ -1841,7 +2036,7 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
                 continue;
             }
             let k = em / pm.mass;
-            let local = x.rot * Mat3::from_diagonal(pm.inertia * k) * x.rot.transpose();
+            let local = x.rot * (pm.inertia() * k) * x.rot.transpose();
             let o = wc - com;
             let shift = (Mat3::IDENTITY * o.length_squared()) - outer(o, o);
             i += local + shift * em;
@@ -1864,7 +2059,7 @@ pub fn assembly_com_offset(d: &Document, r: Ref) -> Vec3 {
             let pm = match masses.get(p) {
                 Some(pm) => *pm,
                 None => {
-                    let pm = rustudio_physics::physics::part_mass(d, *p);
+                    let pm = cached_part_mass(d, *p);
                     let keep = d.dom.get_by_ref(*p).is_some_and(|i| {
                         i.name != "Head" && !d.class_of(i.parent()).is_some_and(|c| doc::is_a(c.as_str(), "Accoutrement"))
                     });
@@ -2419,14 +2614,16 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                         at_root
                     }
                 } else {
-                    live_v
-                        .or_else(|| w.velocities.get(&r).copied())
-                        .or(dom_com)
-                        .unwrap_or(Vec3::ZERO)
+                    // (another part's own body is not its root's: REE
+                    // assembly_reads "reroot anchor none X root=Z velocity=0 0 0")
+                    live_v.or(dom_com).unwrap_or(Vec3::ZERO)
                 };
                 vec3(lua, v)?
             }
             "Velocity" => {
+                if bodies_kept() {
+                    keep_motion(&mut *world(lua)?, r);
+                }
                 let w = world(lua)?;
                 let d = w.d();
                 let in_world = world_root_of(d, r).is_some();
@@ -2436,7 +2633,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 })
                 .flatten()
                 .filter(|&(w, _)| w != Vec3::ZERO);
-                let live_v = w.velocities.get(&root).or_else(|| w.velocities.get(&r)).copied();
+                let live_v = w.velocities.get(&root).copied();
                 let dom_com = v3p(d, root, "AssemblyLinearVelocity");
                 let v = if let Some((omega, com)) = live_spin {
                     let v_com = live_v.or(dom_com).unwrap_or(Vec3::ZERO);
@@ -2464,7 +2661,6 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 } else {
                     w.velocities
                         .get(&root)
-                        .or_else(|| w.velocities.get(&r))
                         .copied()
                         .or_else(|| v3p(d, root, "AssemblyLinearVelocity"))
                         .unwrap_or(Vec3::ZERO)
@@ -2472,6 +2668,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 vec3(lua, v)?
             }
             "AssemblyAngularVelocity" | "RotVelocity" => {
+                if bodies_kept() {
+                    keep_motion(&mut *world(lua)?, r);
+                }
                 let w = world(lua)?;
                 let d = w.d();
                 let root = if world_root_of(d, r).is_some() {
@@ -2585,18 +2784,13 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             };
             // Adapted from `roblox-engine-emulator` (`src/world/gravity.rs::assign` / `write_motion`):
             // AssemblyLinearVelocity sets CoM velocity keeping spin; Velocity sets root velocity keeping spin.
-            let (root, parts, at_root, spin, v_com, root_pos) = {
+            let (root, at_root, spin, v_com, root_pos) = {
                 let mut w = world(lua)?;
-                let (root, parts, at_root, spin, v_com, root_pos) = {
+                let (root, at_root, spin, v_com, root_pos) = {
                     let d = w.d();
                     let in_world = world_root_of(d, r).is_some();
-                    let (root, parts) = if in_world {
-                        with_graph(d, |g| (g.root(d, r), g.assembly(r)))
-                    } else {
-                        (r, vec![r])
-                    };
-                    let spin = v3p(d, r, "AssemblyAngularVelocity")
-                        .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
+                    let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
+                    let spin = v3p(d, root, "AssemblyAngularVelocity")
                         .or_else(|| v3p(d, root, "RotVelocity"))
                         .unwrap_or(Vec3::ZERO);
                     let offset = if in_world && spin != Vec3::ZERO {
@@ -2607,40 +2801,31 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     let at_root = if key == "Velocity" { v.0 } else { v.0 - spin.cross(offset) };
                     let v_com = at_root + spin.cross(offset);
                     let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
-                    (root, parts, at_root, spin, v_com, root_pos)
+                    (root, at_root, spin, v_com, root_pos)
                 };
                 w.velocities.insert(root, v_com);
                 if root != r {
                     w.velocities.insert(r, v_com);
                 }
                 w.velocity_requests.push((root, v_com));
-                (root, parts, at_root, spin, v_com, root_pos)
+                (root, at_root, spin, v_com, root_pos)
             };
             let dv_com = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v_com.x, v_com.y, v_com.z));
-            let dv_spin = Variant::Vector3(rbx_dom_weak::types::Vector3::new(spin.x, spin.y, spin.z));
-            for &p in &parts {
+            // (the motion is the root's body's, and the written part's; the
+            // other parts' bodies keep what they hold until a read keeps
+            // the root's in them: REE assembly_reads "when read-write Z ...
+            // 1 0 -4")
+            note_body(&[root, r]);
+            for p in if root == r { vec![r] } else { vec![root, r] } {
                 let own = if p == root || spin == Vec3::ZERO {
                     at_root
                 } else {
-                    let pos = world(lua)?.d().prop(p, "CFrame").and_then(|v| match v {
-                        Variant::CFrame(c) => Some(Vec3::new(c.position.x, c.position.y, c.position.z)),
-                        _ => None,
-                    }).unwrap_or(root_pos);
+                    let pos = xf(world(lua)?.d(), p, "CFrame").map_or(root_pos, |x| x.pos);
                     at_root + spin.cross(pos - root_pos)
                 };
                 let dv_own = Variant::Vector3(rbx_dom_weak::types::Vector3::new(own.x, own.y, own.z));
-                if p == root || p == r {
-                    store_prop(lua, p, "Velocity", dv_own)?;
-                    store_prop(lua, p, "AssemblyLinearVelocity", dv_com.clone())?;
-                } else {
-                    let mut w = world(lua)?;
-                    if let Some(i) = w.dm().dom.get_by_ref_mut(p) {
-                        i.properties.insert(rbx_dom_weak::ustr("Velocity"), dv_own);
-                        i.properties.insert(rbx_dom_weak::ustr("AssemblyLinearVelocity"), dv_com.clone());
-                        i.properties.insert(rbx_dom_weak::ustr("AssemblyAngularVelocity"), dv_spin.clone());
-                        i.properties.insert(rbx_dom_weak::ustr("RotVelocity"), dv_spin.clone());
-                    }
-                }
+                store_prop(lua, p, "Velocity", dv_own)?;
+                store_prop(lua, p, "AssemblyLinearVelocity", dv_com.clone())?;
             }
             Ok(true)
         }
@@ -2648,21 +2833,16 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             let Some(v) = ud::<LVector3>(value) else {
                 return Ok(false);
             };
-            let (id, root, parts, at_root, v_com, root_pos) = {
+            let (id, root, at_root, v_com, root_pos) = {
                 let mut w = world(lua)?;
-                let (id, root, parts, at_root, v_com, root_pos) = {
+                let (id, root, at_root, v_com, root_pos) = {
                     let d = w.d();
                     let in_world = world_root_of(d, r).is_some();
-                    let (root, parts) = if in_world {
-                        with_graph(d, |g| (g.root(d, r), g.assembly(r)))
-                    } else {
-                        (r, vec![r])
-                    };
+                    let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
                     let prev_root_v = v3p(d, root, "Velocity")
                         .or_else(|| w.velocities.get(&root).copied())
                         .unwrap_or(Vec3::ZERO);
-                    let prev_spin = v3p(d, r, "RotVelocity")
-                        .or_else(|| v3p(d, root, "RotVelocity"))
+                    let prev_spin = v3p(d, root, "RotVelocity")
                         .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
                         .unwrap_or(Vec3::ZERO);
                     let offset = if in_world && (prev_spin != Vec3::ZERO || v.0 != Vec3::ZERO) {
@@ -2677,40 +2857,29 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     };
                     let v_com = at_root + v.0.cross(offset);
                     let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
-                    (d.id, root, parts, at_root, v_com, root_pos)
+                    (d.id, root, at_root, v_com, root_pos)
                 };
                 w.velocities.insert(root, v_com);
                 w.velocity_requests.push((root, v_com));
-                (id, root, parts, at_root, v_com, root_pos)
+                (id, root, at_root, v_com, root_pos)
             };
             rustudio_physics::physics::live::queue_spin_set(id, root, v.0);
             let dv_spin = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v.0.x, v.0.y, v.0.z));
             let dv_com = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v_com.x, v_com.y, v_com.z));
-            for &p in &parts {
+            // (the root's body and the written part's, as for a linear write)
+            note_body(&[root, r]);
+            for p in if root == r { vec![r] } else { vec![root, r] } {
                 let own = if p == root || v.0 == Vec3::ZERO {
                     at_root
                 } else {
-                    let pos = world(lua)?.d().prop(p, "CFrame").and_then(|val| match val {
-                        Variant::CFrame(c) => Some(Vec3::new(c.position.x, c.position.y, c.position.z)),
-                        _ => None,
-                    }).unwrap_or(root_pos);
+                    let pos = xf(world(lua)?.d(), p, "CFrame").map_or(root_pos, |x| x.pos);
                     at_root + v.0.cross(pos - root_pos)
                 };
                 let dv_own = Variant::Vector3(rbx_dom_weak::types::Vector3::new(own.x, own.y, own.z));
-                if p == root || p == r {
-                    store_prop(lua, p, "Velocity", dv_own)?;
-                    store_prop(lua, p, "AssemblyLinearVelocity", dv_com.clone())?;
-                    store_prop(lua, p, "RotVelocity", dv_spin.clone())?;
-                    store_prop(lua, p, "AssemblyAngularVelocity", dv_spin.clone())?;
-                } else {
-                    let mut w = world(lua)?;
-                    if let Some(i) = w.dm().dom.get_by_ref_mut(p) {
-                        i.properties.insert(rbx_dom_weak::ustr("Velocity"), dv_own);
-                        i.properties.insert(rbx_dom_weak::ustr("AssemblyLinearVelocity"), dv_com.clone());
-                        i.properties.insert(rbx_dom_weak::ustr("RotVelocity"), dv_spin.clone());
-                        i.properties.insert(rbx_dom_weak::ustr("AssemblyAngularVelocity"), dv_spin.clone());
-                    }
-                }
+                store_prop(lua, p, "Velocity", dv_own)?;
+                store_prop(lua, p, "AssemblyLinearVelocity", dv_com.clone())?;
+                store_prop(lua, p, "RotVelocity", dv_spin.clone())?;
+                store_prop(lua, p, "AssemblyAngularVelocity", dv_spin.clone())?;
             }
             Ok(true)
         }
@@ -2762,6 +2931,17 @@ fn scale_to(lua: &Lua, model: Ref, args: &MultiValue) -> mlua::Result<MultiValue
                     if let Some(x) = xf(d, r, key) {
                         writes.push((r, key, Variant::CFrame(scale_xf(x).to_cframe())));
                     }
+                }
+            } else if r != model && doc::is_a(c, "Model") {
+                // A nested model scales with it: its own scale, and its stored
+                // pivot moves about the pivot (REE loopback
+                // replicated_model_moves "inner 3 22.000,20.000,0.000").
+                let own = rustudio_render::scene::f32_of(d.prop(r, "Scale")).unwrap_or(1.0);
+                writes.push((r, "Scale", Variant::Float32(own * k)));
+                if let Some(Variant::OptionalCFrame(Some(cf))) = d.prop(r, "WorldPivotData") {
+                    let x = Xform::from_cframe(&cf);
+                    let moved = Xform { pos: pivot.pos + (x.pos - pivot.pos) * k, rot: x.rot };
+                    writes.push((r, "WorldPivotData", Variant::OptionalCFrame(Some(moved.to_cframe()))));
                 }
             } else if c == "SpecialMesh" {
                 if let Some(v) = v3p(d, r, "Scale") {
@@ -2857,7 +3037,7 @@ fn touching_others(lua: &Lua, root: Ref, args: &MultiValue) -> mlua::Result<Mult
             }
         }
     }
-    let mut others: Vec<(Xform, Vec3)> = Vec::new();
+    let mut others: Vec<(Xform, Vec3, u8)> = Vec::new();
     let mut stack: Vec<Ref> = d.dom.get_by_ref(root).map(|i| i.children().to_vec()).unwrap_or_default();
     while let Some(r) = stack.pop() {
         let Some(i) = d.dom.get_by_ref(r) else { continue };
@@ -2865,13 +3045,33 @@ fn touching_others(lua: &Lua, root: Ref, args: &MultiValue) -> mlua::Result<Mult
             continue;
         }
         if doc::is_a(&i.class, "BasePart") && i.class != "Terrain" && !set.contains(&r) {
-            if let Some(obb) = part_obb(d, r) {
-                others.push(obb);
+            if let Some((xf, sz)) = part_obb(d, r) {
+                let kind = rustudio_physics::query_shapes::kind_of(d, r, &i.class);
+                others.push((xf, sz, kind));
             }
         }
         stack.extend_from_slice(i.children());
     }
-    let hit = set.iter().filter_map(|r| part_obb(d, *r)).any(|a| others.iter().any(|b| obb_overlap(&a, b, pad)));
+    let shrink = |sz: Vec3| (sz - Vec3::splat(pad * 2.0)).max(Vec3::splat(1e-4));
+    let hit = set
+        .iter()
+        .filter_map(|r| {
+            let (xf, sz) = part_obb(d, *r)?;
+            let cls = d.class_of(*r).unwrap_or_default();
+            let kind = rustudio_physics::query_shapes::kind_of(d, *r, &cls);
+            Some((xf, sz, kind))
+        })
+        .any(|a| {
+            others.iter().any(|b| {
+                if !obb_overlap(&(a.0, a.1), &(b.0, b.1), pad) {
+                    return false;
+                }
+                if a.2 == rustudio_physics::query_shapes::BOX && b.2 == rustudio_physics::query_shapes::BOX {
+                    return true;
+                }
+                rustudio_physics::query_shapes::part_part(&a.0, shrink(a.1), a.2, &b.0, shrink(b.1), b.2)
+            })
+        });
     one(Value::Boolean(hit))
 }
 
@@ -3259,68 +3459,6 @@ pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
     }
 }
 
-/// `BasePart:MakeJoints()` / `Model:MakeJoints()`: creates surface joints for
-/// touching coplanar faces using Studio's exact 10×10 `SurfaceType` matrix.
-pub fn make_surface_joints(lua: &Lua, target: Ref) -> mlua::Result<()> {
-    let specs: Vec<(&'static str, Ref, Ref, Xform, Xform, f32, f32)> = {
-        let w = world(lua)?;
-        let d = w.d();
-        let Some(ws) = d.workspace() else { return Ok(()) };
-        let targets: Vec<Ref> = parts_of(d, &[target])
-            .into_iter()
-            .filter(|r| d.is_ancestor(ws, *r) && d.class_of(*r).is_some_and(|c| c != "Terrain"))
-            .collect();
-        if targets.is_empty() {
-            return Ok(());
-        }
-        let all_parts: Vec<Ref> = parts_of(d, &[ws])
-            .into_iter()
-            .filter(|r| d.class_of(*r).is_some_and(|c| c != "Terrain"))
-            .collect();
-        let mut seen: HashSet<(Ref, Ref)> = HashSet::new();
-        let mut out = Vec::new();
-        for &b in &targets {
-            let Some(ob) = part_obb(d, b) else { continue };
-            for &a in &all_parts {
-                if a == b || seen.contains(&(b, a)) || seen.contains(&(a, b)) {
-                    continue;
-                }
-                let Some(oa) = part_obb(d, a) else { continue };
-                let Some((fb, fa)) = touching_faces(&ob, &oa) else { continue };
-                let sb = rustudio_render::scene::enum_u32(d.prop(b, surface_prop(fb))).unwrap_or(0);
-                let sa = rustudio_render::scene::enum_u32(d.prop(a, surface_prop(fa))).unwrap_or(0);
-                let Some((cls, p0_is_a)) = surface_joint_spec(sb, sa) else { continue };
-                seen.insert((b, a));
-                let (p0, p1, c0, c1, hu, hv) = if p0_is_a {
-                    let (c0, c1, hu, hv) = contact_joint_frames(&oa, fa, &ob, fb);
-                    (a, b, c0, c1, hu, hv)
-                } else {
-                    let (c0, c1, hu, hv) = contact_joint_frames(&ob, fb, &oa, fa);
-                    (b, a, c0, c1, hu, hv)
-                };
-                out.push((cls, p0, p1, c0, c1, hu, hv));
-            }
-        }
-        out
-    };
-    for (cls, p0, p1, c0, c1, hu, hv) in specs {
-        let j = crate::runtime::ext::create_any(lua, cls)?;
-        store_prop(lua, j, "Part0", Variant::Ref(p0))?;
-        store_prop(lua, j, "Part1", Variant::Ref(p1))?;
-        store_prop(lua, j, "C0", Variant::CFrame(c0.to_cframe()))?;
-        store_prop(lua, j, "C1", Variant::CFrame(c1.to_cframe()))?;
-        if cls == "Glue" {
-            let v3 = |x: f32, y: f32| Variant::Vector3(rbx_dom_weak::types::Vector3::new(x, y, 0.0));
-            store_prop(lua, j, "F0", v3(-hu, -hv))?;
-            store_prop(lua, j, "F1", v3(-hu, hv))?;
-            store_prop(lua, j, "F2", v3(hu, hv))?;
-            store_prop(lua, j, "F3", v3(hu, -hv))?;
-        }
-        set_parent(lua, j, p0)?;
-    }
-    Ok(())
-}
-
 /// Welds parts of `set` to the `others` whose faces they sit on (mode 0
 /// All: any touching faces; 1 Surface: a joinable surface on either side).
 /// Exact `Weld` C0/C1 frames for `Workspace:JoinToOutsiders` (adapted from
@@ -3640,13 +3778,14 @@ fn weld_touching(lua: &Lua, set: &[Ref], others: &[Ref], mode: u32) -> mlua::Res
                     continue;
                 }
                 if mode == 0 {
-                    // Skip pairs that already have an active rigid joint between them.
+                    // Skip pairs that a joint in the part's list holds
+                    // already: a rigid joint, a Rotate or an active
+                    // constraint (REE join_to_outsiders "between them
+                    // Rotate -> none", "HingeConstraint -> none"; a
+                    // VelocityMotor, a NoCollisionConstraint or a
+                    // disabled one is in no list: "-> Weld 'Weld' B-A").
                     let already = with_graph(d, |g| {
-                        g.joints.get(a).into_iter().flatten().any(|j| {
-                            g.recs.get(j).is_some_and(|rec| {
-                                matches!(rec.link, Some((x, y)) if (x == *a && y == *b) || (x == *b && y == *a))
-                            })
-                        })
+                        g.joints.get(a).into_iter().flatten().any(|j| g.recs.get(j).is_some_and(|rec| rec.named.contains(b)))
                     });
                     if already {
                         continue;
@@ -3708,12 +3847,14 @@ pub fn join_between(lua: &Lua, inst: Ref, target: Option<Ref>) -> mlua::Result<(
 /// and `Surface (1)` create `Weld` for all touching pairs.
 fn joints_list_arg(args: &MultiValue) -> mlua::Result<Vec<Ref>> {
     // Adapted from roblox-engine-emulator (world/mod.rs joints_list).
+    if args.len() < 2 {
+        return Err(rt_err("Argument 1 missing or nil"));
+    }
     let t = match arg(args, 1) {
         Value::Table(t) => t,
         other => {
             let kind = match other {
                 Value::Nil => "nil",
-                Value::Boolean(_) => "boolean",
                 Value::Number(_) | Value::Integer(_) => "number",
                 Value::String(_) => "string",
                 Value::Function(_) => "function",
@@ -3791,8 +3932,260 @@ fn join_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
             .collect();
         (set, others)
     };
+    // (in the order they came into the Workspace: loaded ones first, as
+    // they are in the tree)
+    let others = match lua.app_data_ref::<EntryOrder>() {
+        Some(e) => {
+            let mut others = others;
+            others.sort_by_key(|r| e.at.get(r).copied().unwrap_or(0));
+            others
+        }
+        None => others,
+    };
     weld_touching(lua, &set, &others, 0)?;
     none()
+}
+
+thread_local! {
+    /// Parts a script gave a motion, and those a read kept one in: until a
+    /// script writes one, no read has a motion to keep.
+    static BODIES: RefCell<HashSet<Ref>> = RefCell::new(HashSet::new());
+}
+
+/// Whether a read may keep a motion ([`keep_motion`]): one TLS read.
+pub(crate) fn bodies_kept() -> bool {
+    BODIES.with(|b| !b.borrow().is_empty())
+}
+
+fn note_body(parts: &[Ref]) {
+    BODIES.with(|b| b.borrow_mut().extend(parts.iter().copied()));
+}
+
+/// A script's read of where `r` is or how it moves (Velocity, RotVelocity,
+/// AssemblyAngularVelocity, CFrame, Position, Orientation, Rotation,
+/// GetPivot, Clone) keeps in the body of each part on the path from its
+/// assembly's root to it the root's motion at that part, zero included, as
+/// it is at the read: a part split off later moves with it (REE
+/// assembly_reads "read velocity Z root=Z linear=1 0 -4", "zero read Z ...
+/// 0 0 0"; AssemblyLinearVelocity, AssemblyMass and the like keep nothing:
+/// "read linear Z ... 0 0 0").
+pub(crate) fn keep_motion(w: &mut World, r: Ref) {
+    let kept = {
+        let d = w.d();
+        if world_root_of(d, r).is_none() {
+            return;
+        }
+        let path = BODIES.with(|b| {
+            let b = b.borrow();
+            with_graph(d, |g| {
+                let members = &g.groups[*g.group.get(&r)?];
+                if members.len() < 2 || !members.iter().any(|m| b.contains(m)) {
+                    return None;
+                }
+                let root = g.root(d, r);
+                if root == r {
+                    return None;
+                }
+                let mut prev: HashMap<Ref, Ref> = HashMap::from([(root, root)]);
+                let mut queue = VecDeque::from([root]);
+                while let Some(x) = queue.pop_front() {
+                    if x == r {
+                        break;
+                    }
+                    for &y in g.rigid.get(&x).into_iter().flatten() {
+                        if !prev.contains_key(&y) {
+                            prev.insert(y, x);
+                            queue.push_back(y);
+                        }
+                    }
+                }
+                let mut path = Vec::new();
+                let mut x = r;
+                while x != root {
+                    path.push(x);
+                    x = *prev.get(&x)?;
+                }
+                Some((root, path))
+            })
+        });
+        let Some((root, path)) = path else { return };
+        let v_root = v3p(d, root, "Velocity").unwrap_or(Vec3::ZERO);
+        let spin = v3p(d, root, "RotVelocity").or_else(|| v3p(d, root, "AssemblyAngularVelocity")).unwrap_or(Vec3::ZERO);
+        let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+        path.into_iter()
+            .map(|p| {
+                let pos = xf(d, p, "CFrame").map_or(root_pos, |x| x.pos);
+                (p, v_root + spin.cross(pos - root_pos), spin)
+            })
+            .collect::<Vec<_>>()
+    };
+    keep_bodies(w, &kept);
+}
+
+/// A simulation step keeps an anchored moving assembly's motion in each of
+/// its parts' bodies, as a read does along a path (REE assembly_reads
+/// "conveyor frame Y root=Y velocity=1 0 -2 rotvelocity=0 0.5 0").
+pub fn step_kept_motion(w: &mut World) {
+    if !bodies_kept() {
+        return;
+    }
+    let roots: Vec<Ref> = BODIES.with(|b| b.borrow().iter().copied().collect());
+    let kept: Vec<(Ref, Vec3, Vec3)> = {
+        let d = w.d();
+        let mut kept = Vec::new();
+        for root in roots {
+            if !anchored(d, root) || world_root_of(d, root).is_none() {
+                continue;
+            }
+            let v_root = v3p(d, root, "Velocity").unwrap_or(Vec3::ZERO);
+            let spin = v3p(d, root, "RotVelocity").or_else(|| v3p(d, root, "AssemblyAngularVelocity")).unwrap_or(Vec3::ZERO);
+            if v_root == Vec3::ZERO && spin == Vec3::ZERO {
+                continue;
+            }
+            let members = with_graph(d, |g| (g.root(d, root) == root).then(|| g.assembly(root)).unwrap_or_default());
+            let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+            for p in members.into_iter().filter(|&p| p != root) {
+                let pos = xf(d, p, "CFrame").map_or(root_pos, |x| x.pos);
+                kept.push((p, v_root + spin.cross(pos - root_pos), spin));
+            }
+        }
+        kept
+    };
+    keep_bodies(w, &kept);
+}
+
+/// Each part's body takes the motion given, quietly.
+fn keep_bodies(w: &mut World, kept: &[(Ref, Vec3, Vec3)]) {
+    let v3 = |v: Vec3| Variant::Vector3(rbx_dom_weak::types::Vector3::new(v.x, v.y, v.z));
+    for &(p, lin, spin) in kept {
+        if let Some(i) = w.dm().dom.get_by_ref_mut(p) {
+            i.properties.insert(ustr("Velocity"), v3(lin));
+            i.properties.insert(ustr("AssemblyLinearVelocity"), v3(lin));
+            i.properties.insert(ustr("RotVelocity"), v3(spin));
+            i.properties.insert(ustr("AssemblyAngularVelocity"), v3(spin));
+        }
+        if let Some(v) = w.velocities.get_mut(&p) {
+            *v = lin;
+        }
+    }
+    let parts: Vec<Ref> = kept.iter().map(|k| k.0).collect();
+    note_body(&parts);
+}
+
+/// The order parts came into their world (JoinToOutsiders welds a part to
+/// the others in it): a part moved within its world keeps its place.
+#[derive(Default)]
+struct EntryOrder {
+    next: u64,
+    at: HashMap<Ref, u64>,
+}
+
+/// `r` moved from under `old` to under `new_parent`: when that changed its
+/// world, its parts come in now, `r` first, then each part after its own
+/// descendants (REE join_to_outsiders "Folder{D{A},Sub{E},C} at once ->
+/// A,D,E,C", "P at C's place with child Q at A's, at once -> P,Q", "made
+/// A,C,D, A to another Folder -> A,C,D").
+pub fn parts_entered(lua: &Lua, r: Ref, old: Ref, new_parent: Ref, moved: &[Ref]) -> mlua::Result<()> {
+    // (None: out of every world, forgotten)
+    let order: Option<Vec<Ref>> = {
+        let w = world(lua)?;
+        let d = w.d();
+        joints_left(d, r, new_parent, moved);
+        if !std::iter::once(r).chain(moved.iter().copied()).any(|x| is_part(d, x)) {
+            return Ok(());
+        }
+        let root_at = |n: Ref| {
+            let mut cur = n;
+            while let Some(i) = d.dom.get_by_ref(cur) {
+                if doc::is_a(i.class.as_str(), "WorldRoot") {
+                    return Some(cur);
+                }
+                cur = i.parent();
+            }
+            None
+        };
+        let after = root_at(new_parent);
+        let before = root_at(old);
+        if after.is_some() && after == before {
+            return Ok(());
+        }
+        if before.is_some() {
+            parts_left(d, r, moved);
+        }
+        fn post(d: &Document, x: Ref, out: &mut Vec<Ref>) {
+            let Some(i) = d.dom.get_by_ref(x) else { return };
+            for &c in i.children() {
+                post(d, c, out);
+                if is_part(d, c) {
+                    out.push(c);
+                }
+            }
+        }
+        after.map(|_| {
+            let mut order = Vec::new();
+            if is_part(d, r) {
+                order.push(r);
+            }
+            post(d, r, &mut order);
+            order
+        })
+    };
+    let Some(order) = order else {
+        if let Some(mut e) = lua.app_data_mut::<EntryOrder>() {
+            for x in std::iter::once(r).chain(moved.iter().copied()) {
+                e.at.remove(&x);
+            }
+        }
+        return Ok(());
+    };
+    if lua.app_data_ref::<EntryOrder>().is_none() {
+        lua.set_app_data(EntryOrder::default());
+    }
+    let mut e = lua.app_data_mut::<EntryOrder>().ok_or_else(|| rt_err("entry order missing"))?;
+    for p in order {
+        e.next += 1;
+        let at = e.next;
+        e.at.insert(p, at);
+    }
+    Ok(())
+}
+
+/// Joints carried out of every world and JointsService leave their parts'
+/// lists then, even when they come back before the lists are read.
+fn joints_left(d: &Document, r: Ref, new_parent: Ref, moved: &[Ref]) {
+    let joint = |x: &Ref| d.class_of(*x).is_some_and(|c| kind_of(c.as_str()) >= 2);
+    if !joint(&r) && !moved.iter().any(joint) {
+        return;
+    }
+    let mut cur = new_parent;
+    while let Some(i) = d.dom.get_by_ref(cur) {
+        if i.class == "JointsService" || doc::is_a(i.class.as_str(), "WorldRoot") {
+            return;
+        }
+        cur = i.parent();
+    }
+    GRAPHS.with(|gs| {
+        let mut gs = gs.borrow_mut();
+        let Some((_, g)) = gs.iter_mut().find(|(id, _)| *id == d.id) else { return };
+        for x in std::iter::once(r).chain(moved.iter().copied()) {
+            if g.recs.contains_key(&x) {
+                g.relist.insert(x);
+            }
+        }
+    });
+}
+
+/// The parts `r` carried out of their world ([`Graph::left`]).
+fn parts_left(d: &Document, r: Ref, moved: &[Ref]) {
+    GRAPHS.with(|gs| {
+        let mut gs = gs.borrow_mut();
+        let Some((_, g)) = gs.iter_mut().find(|(id, _)| *id == d.id) else { return };
+        for x in std::iter::once(r).chain(moved.iter().copied()) {
+            if g.joints.contains_key(&x) || g.watch.contains_key(&x) {
+                g.left.insert(x);
+            }
+        }
+    });
 }
 
 /// Workspace:UnjoinFromOutsiders(objects): removes joints between the
@@ -3802,28 +4195,42 @@ fn unjoin_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
     let doomed: Vec<Ref> = {
         let w = world(lua)?;
         let d = w.d();
-        let mut set: HashSet<Ref> = HashSet::new();
-        for o in &objs {
-            if is_part(d, *o) {
-                set.insert(*o);
+        let Some(ws) = d.workspace() else { return none() };
+        // (the listed parts in the order the list first reaches them, each
+        // entry walked depth first; every instance looked at once)
+        let mut seen: HashSet<Ref> = HashSet::new();
+        let mut parts: Vec<Ref> = Vec::new();
+        for &o in &objs {
+            if d.dom.get_by_ref(o).is_none() || !seen.insert(o) {
+                continue;
             }
-            set.extend(d.dom.descendants_of(*o).filter(|i| doc::is_a(&i.class, "BasePart")).map(|i| i.referent()));
+            let mut stack = vec![o];
+            while let Some(x) = stack.pop() {
+                if is_part(d, x) {
+                    parts.push(x);
+                }
+                if let Some(i) = d.dom.get_by_ref(x) {
+                    stack.extend(i.children().iter().rev().copied().filter(|c| seen.insert(*c)));
+                }
+            }
         }
+        // (each part's active rigid JointInstances, in its list's order, to
+        // a part of the Workspace's world that is not listed: Workspace
+        // removes rigid JointInstances only, not a WeldConstraint, a
+        // RigidConstraint or a Rotate)
         let mut v = Vec::new();
         with_graph(d, |g| {
-            for p in &set {
-                for j in g.joints_of(*p) {
-                    let c = d.class_of(j).map(|c| c.to_string()).unwrap_or_default();
-                    // Workspace:UnjoinFromOutsiders removes rigid JointInstances only
-                    // (not WeldConstraint, RigidConstraint, or Rotate* hinges).
-                    if !doc::is_a(&c, "JointInstance")
-                        || matches!(c.as_str(), "Rotate" | "RotateP" | "RotateV" | "VelocityMotor")
-                    {
+            for &p in &parts {
+                if world_root_of(d, p) != Some(ws) {
+                    continue;
+                }
+                for &j in g.attached.get(&p).into_iter().flatten() {
+                    let Some(rec) = g.recs.get(&j) else { continue };
+                    let Some(&other) = rec.named.iter().find(|&&x| x != p) else { continue };
+                    if seen.contains(&other) || world_root_of(d, other) != Some(ws) {
                         continue;
                     }
-                    let (a, b) = (refp(d, j, "Part0"), refp(d, j, "Part1"));
-                    let inside = |x: Option<Ref>| x.is_some_and(|x| set.contains(&x));
-                    if inside(a) != inside(b) && !v.contains(&j) {
+                    if !v.contains(&j) {
                         v.push(j);
                     }
                 }

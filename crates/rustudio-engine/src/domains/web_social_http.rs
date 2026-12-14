@@ -6,6 +6,13 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 fn login_session() -> Result<Arc<rustudio_account::Session>, String> {
     static CACHE: Mutex<Option<(String, Arc<rustudio_account::Session>)>> = Mutex::new(None);
+    // (the web unreachable: a request fails to connect, as a Roblox 0.747
+    // server's with every request sent to a closed port; REE
+    // loopback/character_appearance_offline "GroupService:GetGroupInfoAsync()
+    // failed because HTTP unknown error (HttpError: ConnectFail)")
+    if rustudio_core::assets::offline() {
+        return Err("HTTP unknown error (HttpError: ConnectFail)".into());
+    }
     let config = rustudio_account::AccountConfig::load().map_err(|e| e.to_string())?;
     let (cookie, _) = rustudio_account::session::load_cookie(!config.signed_out)
         .map_err(|e| e.to_string())?
@@ -344,12 +351,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             state(lua)?.raw_get::<Value>(format!("filter:{r:?}:text"))
         })?,
     )?;
+    lua.globals().set(
+        "__ws_filter_from",
+        lua.create_function(|lua, inst: Value| {
+            let r = opt_inst(&inst).ok_or_else(|| rt_err("Instance expected"))?;
+            state(lua)?.raw_get::<Value>(format!("filter:{r:?}:from"))
+        })?,
+    )?;
     lua.globals().set("__ws_filter",lua.create_function(|lua,(text,user,translated):(String,i64,bool)| {
         if world(lua)?.side != Side::Server {return Err(rt_err("Must only be called from server scripts"))}
         let connected=world(lua)?.d().dom.descendants().any(|i|i.class.as_str()=="Player" && matches!(i.properties.get(&"UserId".into()),Some(rbx_dom_weak::types::Variant::Int64(id)) if *id==user));
         if !connected {return Err(rt_err("The sender must be connected to the current server"))}
         let source=crate::runtime::ext::create_any(lua,"TextFilterResult")?;
         state(lua)?.raw_set(format!("filter:{source:?}:text"),text)?;
+        state(lua)?.raw_set(format!("filter:{source:?}:from"),user)?;
         if !translated { return inst_value(lua,source); }
         let r=crate::runtime::ext::create_any(lua,"TextFilterTranslatedResult")?;
         state(lua)?.raw_set(format!("filter:{r:?}:SourceText"),inst_value(lua,source)?)?;
@@ -393,6 +408,10 @@ local function __ws_cast_user_int64(u)
     end
     if tu == 'function' then error('Unable to cast Function to int64', 0) end
     if tu == 'EnumItem' then error('Unable to cast ' .. tostring(u.EnumType) .. ' to int64', 0) end
+    -- (REE text_filter "thread: error Unable to cast null to int64", "CFrame:
+    -- error Unable to cast CoordinateFrame to int64", newproxy and Enum null)
+    if tu == 'CFrame' then error('Unable to cast CoordinateFrame to int64', 0) end
+    if tu == 'thread' or tu == 'userdata' or tu == 'Enum' or tu == 'Enums' then error('Unable to cast null to int64', 0) end
     error('Unable to cast ' .. tu .. ' to int64', 0)
 end
 M.GetNonChatStringForBroadcastAsync=function(self) return __ws_filter_text(self) end
@@ -405,8 +424,14 @@ M.GetNonChatStringForUserAsync=function(self,user)
 end
 M.GetChatForUserAsync=function(self,user)
     local uid = __ws_cast_user_int64(user)
-    if not game:GetService('Players'):GetPlayerByUserId(uid) then
-        error('The target user must be connected to the current server', 0)
+    local from = __ws_filter_from(self)
+    local players = game:GetService('Players')
+    if not players:GetPlayerByUserId(uid) or (from ~= nil and not players:GetPlayerByUserId(from)) then
+        -- (the target and the result's sender: REE text_filter
+        -- "GetChatForUserAsync 0.1: error Both users must be connected to
+        -- the current server", text_filter_players "after it left, its
+        -- result's chat")
+        error('Both users must be connected to the current server', 0)
     end
     return __ws_filter_text(self)
 end

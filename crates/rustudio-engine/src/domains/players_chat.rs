@@ -544,7 +544,62 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
         | "ReportChatAbuse"
         | "SetChatStyle"
         | "SetLocalPlayerInfo" => none(),
-        "Chat" => none(),
+        "Chat" => {
+            // Right-to-left: color (ChatColor?), message (string), partOrCharacter (Instance in Workspace).
+            if let Some(cv) = args.get(3).filter(|v| !v.is_nil()) {
+                let ok = match cv {
+                    Value::UserData(u) => u
+                        .borrow::<crate::ltypes::LEnumItem>()
+                        .is_ok_and(|e| e.enum_type == "ChatColor"),
+                    Value::String(s) => s
+                        .to_str()
+                        .ok()
+                        .is_some_and(|t| crate::ltypes::LEnumItem::from_name("ChatColor", &t).is_some()),
+                    Value::Integer(n) => crate::ltypes::LEnumItem::from_value("ChatColor", *n as u32).is_some(),
+                    Value::Number(f) => {
+                        *f >= 0.0
+                            && f.fract() == 0.0
+                            && crate::ltypes::LEnumItem::from_value("ChatColor", *f as u32).is_some()
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    let ty = match cv {
+                        Value::Number(_) | Value::Integer(_) => "double".to_string(),
+                        Value::Boolean(_) => "bool".to_string(),
+                        Value::UserData(u) => u
+                            .borrow::<crate::ltypes::LEnumItem>()
+                            .map(|e| e.enum_type.clone())
+                            .unwrap_or_else(|_| crate::cmeta::lua_typeof(lua, cv)),
+                        _ => crate::cmeta::lua_typeof(lua, cv),
+                    };
+                    return Err(rt_err(format!("Unable to cast {ty} to ChatColor")));
+                }
+            }
+            let msg = match args.get(2) {
+                None | Some(Value::Nil) => return Err(rt_err("Argument 2 missing or nil")),
+                Some(v) => crate::runtime::string_param(lua, v, 2, true, args.len())?,
+            };
+            let part = match args.get(1) {
+                None | Some(Value::Nil) => return Err(rt_err("partOrCharacter must be non-nil")),
+                Some(v) => match opt_inst(v) {
+                    Some(r) => r,
+                    None => return Err(rt_err("Unable to cast value to Object")),
+                },
+            };
+            let in_ws = {
+                let w = world(lua)?;
+                let d = w.d();
+                d.workspace().is_some_and(|ws| part == ws || d.is_ancestor(ws, part))
+            };
+            if !in_ws {
+                return Err(rt_err("partOrCharacter must be in the Workspace"));
+            }
+            if msg.is_empty() {
+                return Err(rt_err("message must be non-empty"));
+            }
+            none()
+        }
         "ChatIsLoaded"
         | "SendEnableChatButtonClicked"
         | "SendEnableChatButtonShown"
@@ -1289,11 +1344,149 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }
 }
 
+/// A server script's write of a Player's Character (REE services/players.rs
+/// set_character; loopback/character_write, character_respawn): the same
+/// value fires nothing; else CharacterRemoving with the old character, the
+/// old one taken out of its parent (destroyed a second on), then for a new
+/// one the player's new Backpack, CharacterAdded and, the character in the
+/// DataModel, the PlayerGui's reset; then Changed. The client hears
+/// CharacterRemoving and CharacterAdded as the change reaches it
+/// (`RepOp::Event` "CharacterWrite").
+fn character_write(lua: &Lua, player: Ref, value: &Value) -> mlua::Result<bool> {
+    let new = match value {
+        Value::Nil => Ref::none(),
+        v => match opt_inst(v) {
+            Some(m) if world(lua)?.d().class_of(m).is_some_and(|c| doc::is_a(&c, "Model")) => m,
+            // (the generic write's cast and its error)
+            _ => return Ok(false),
+        },
+    };
+    let (old, old_parent, in_dm) = {
+        let w = world(lua)?;
+        let d = w.d();
+        let old = match d.prop(player, "Character") {
+            Some(Variant::Ref(c)) => c,
+            _ => Ref::none(),
+        };
+        let root = d.dom.root_ref();
+        (old, d.dom.get_by_ref(old).map_or_else(Ref::none, |i| i.parent()), new.is_some() && d.is_ancestor(root, new))
+    };
+    if old == new {
+        return Ok(true);
+    }
+    let call = |name: &str, args: MultiValue| -> mlua::Result<()> {
+        match lua.globals().get::<Function>(name) {
+            Ok(f) => f.call::<()>(args),
+            Err(_) => Ok(()),
+        }
+    };
+    if old.is_some() {
+        let arg = inst_value(lua, old)?;
+        world(lua)?.fire(player, "CharacterRemoving", vec![arg]);
+        if old_parent.is_some() {
+            crate::runtime::set_parent(lua, old, Ref::none())?;
+        }
+        call("__rs_character_retire", MultiValue::from_vec(vec![inst_value(lua, old)?]))?;
+    }
+    if new.is_some() {
+        call("__rs_respawn_backpack", MultiValue::from_vec(vec![inst_value(lua, player)?]))?;
+        let arg = inst_value(lua, new)?;
+        world(lua)?.fire(player, "CharacterAdded", vec![arg]);
+        if in_dm {
+            call("__rs_spawn_player_gui", MultiValue::from_vec(vec![inst_value(lua, player)?]))?;
+        }
+    }
+    world(lua)?.record(RepOp::Event(player, "CharacterWrite"));
+    store_prop(lua, player, "Character", Variant::Ref(new))?;
+    Ok(true)
+}
+
+/// A script on a server taking a Player out of Players (a Parent write or
+/// Destroy): the player's leave before the move. Players.DescendantRemoving
+/// of the player; when its Character is an instance, CharacterRemoving, the
+/// character out of its parent and Character nil, the character to go a
+/// second on; the PlayerGui destroyed. The move then fires the rest of the
+/// DescendantRemoving events, PlayerRemoving, then ChildRemoved
+/// (`fire_parent_signals`, `World::leaving_player`). False when `player` is
+/// not a player leaving (REE services/players.rs; loopback/player_leaving).
+pub fn player_leaving(lua: &Lua, player: Ref, new_parent: Ref) -> mlua::Result<bool> {
+    let (character, gui, players) = {
+        let w = world(lua)?;
+        if w.side != Side::Server || w.mode == RunMode::Edit || w.left_players.contains(&player) {
+            return Ok(false);
+        }
+        let d = w.d();
+        let Some(i) = d.dom.get_by_ref(player) else { return Ok(false) };
+        if i.class != "Player" {
+            return Ok(false);
+        }
+        let old = i.parent();
+        if old == new_parent || !d.class_of(old).is_some_and(|c| c == "Players") {
+            return Ok(false);
+        }
+        let character = match d.prop(player, "Character") {
+            Some(Variant::Ref(c)) if d.exists(c) => c,
+            _ => Ref::none(),
+        };
+        let gui = d.find_child(player, "PlayerGui").filter(|g| d.class_of(*g).is_some_and(|c| c == "PlayerGui"));
+        (character, gui, old)
+    };
+    let v = inst_value(lua, player)?;
+    world(lua)?.fire(players, "DescendantRemoving", vec![v]);
+    if character.is_some() {
+        let arg = inst_value(lua, character)?;
+        world(lua)?.fire(player, "CharacterRemoving", vec![arg]);
+        let parent = world(lua)?.d().dom.get_by_ref(character).map_or_else(Ref::none, |i| i.parent());
+        if parent.is_some() {
+            crate::runtime::set_parent(lua, character, Ref::none())?;
+        }
+        // (a client sees CharacterRemoving with the Character change, as for
+        // a script's write: REE "What a client sees of another player
+        // leaving")
+        world(lua)?.record(RepOp::Event(player, "CharacterWrite"));
+        store_prop(lua, player, "Character", Variant::Ref(Ref::none()))?;
+        if let Ok(f) = lua.globals().get::<Function>("__rs_character_retire") {
+            f.call::<()>(inst_value(lua, character)?)?;
+        }
+    }
+    if let Some(gui) = gui {
+        // (its Destroying, then its removal's DescendantRemoving and
+        // ChildRemoved: REE "gui Destroying, player.DescendantRemoving gui,
+        // Players.DescendantRemoving gui, game.DescendantRemoving gui,
+        // player.ChildRemoved gui")
+        let subtree: Vec<Ref> = world(lua)?.d().dom.descendants_of(gui).map(|i| i.referent()).collect();
+        crate::runtime::destroy_inst(lua, gui)?;
+        crate::runtime::fire_descendant_removing(lua, player, &subtree)?;
+        let v = inst_value(lua, gui)?;
+        world(lua)?.fire(player, "ChildRemoved", vec![v]);
+    }
+    world(lua)?.leaving_player = player;
+    Ok(true)
+}
+
+/// After a leaving player's move: its Parent locked, the session told (its
+/// InvokeClient calls fail), the Player to be destroyed five seconds on.
+pub fn player_left(lua: &Lua, player: Ref) -> mlua::Result<()> {
+    {
+        let mut w = world(lua)?;
+        w.leaving_player = Ref::none();
+        w.left_players.insert(player);
+        w.players_left.push(player);
+    }
+    if let Ok(f) = lua.globals().get::<Function>("__rs_player_retire") {
+        f.call::<()>(inst_value(lua, player)?)?;
+    }
+    Ok(())
+}
+
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
     if loc::newindex(lua, r, class, key, value)? {
         return Ok(true);
     }
     match (class, key) {
+        ("Player", "Character") if world(lua)?.side == Side::Server && world(lua)?.mode != RunMode::Edit => {
+            character_write(lua, r, value)
+        }
         // Setting Player.Team [verified: matches Roblox]: the team
         // is only a way to set TeamColor and Neutral; the Team itself follows
         // from those (`relink_team`, run by their stores).
@@ -1301,12 +1494,19 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             let new_team = match value {
                 Value::Nil => Ref::none(),
                 v => {
+                    // Studio 0.747's object-property texts (REE teams).
                     let tr = opt_inst(v).ok_or_else(|| {
-                        rt_err(format!("Unable to assign property Team. Object expected, got {}", v.type_name()))
+                        rt_err(format!(
+                            "Unable to assign property Team. Team expected, got {}",
+                            crate::cmeta::type_name(v)
+                        ))
                     })?;
-                    let is_team = world(lua)?.d().class_of(tr).is_some_and(|c| c == "Team");
-                    if !is_team {
-                        return Err(rt_err("Unable to assign property Team. Team expected"));
+                    let got = world(lua)?.d().class_of(tr);
+                    if got.as_deref() != Some("Team") {
+                        return Err(rt_err(format!(
+                            "Expected Team got {} for Player.Team.",
+                            got.as_deref().unwrap_or("Instance")
+                        )));
                     }
                     tr
                 }
@@ -1354,8 +1554,25 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             }
             Ok(true)
         }
-        ("TextChannel", "DirectChatRequester")
-        | ("TextSource", "UserId")
+        ("TextChannel", "DirectChatRequester") => {
+            // The value's type and class come before the read-only refusal
+            // (REE property_types "TextChannel.DirectChatRequester | Player <-
+            // table ... | Expected Player got Folder ...").
+            if !matches!(value, Value::Nil) {
+                let Some(x) = opt_inst(value) else {
+                    return Err(rt_err(format!(
+                        "Unable to assign property {key}. Player expected, got {}",
+                        crate::cmeta::type_name(value)
+                    )));
+                };
+                let cls = world(lua)?.d().class_of(x).map(|c| c.to_string()).unwrap_or_default();
+                if cls != "Player" {
+                    return Err(rt_err(format!("Expected Player got {cls} for TextChannel.{key}.")));
+                }
+            }
+            Err(rt_err(format!("Unable to assign property {key}. Property is read only")))
+        }
+        ("TextSource", "UserId")
         | ("ChatInputBarConfiguration", "IsFocused" | "AbsolutePosition" | "AbsoluteSize")
         | ("ChatWindowConfiguration", "AbsolutePosition" | "AbsoluteSize")
         | ("ChannelTabsConfiguration", "AbsolutePosition" | "AbsoluteSize") => {
@@ -1577,6 +1794,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // (a load without the appearance has it loaded with no event:
+    // HasAppearanceLoaded true, REE services.luau HasAppearanceLoaded)
+    r.set(
+        "appearance_loaded",
+        lua.create_function(|lua, player: Value| {
+            let Some(p) = opt_inst(&player) else { return Ok(()) };
+            store_prop(lua, p, "InternalCharacterAppearanceLoaded", Variant::Bool(true))
+        })?,
+    )?;
     for (fn_name, core_only) in [("fire_game", false), ("fire_core", true)] {
         r.set(
             fn_name,
@@ -1601,6 +1827,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     r.set("side", lua.create_function(|lua, ()| side_name(lua))?)?;
+    // The web unreachable (RUSTUDIO_OFFLINE=1): how long a web read takes to
+    // fail and how many frames a LoadCharacter waits for the appearance (mech.rs).
+    r.set(
+        "no_web",
+        lua.create_function(|_, ()| {
+            use rustudio_core::mech;
+            let off = rustudio_core::assets::offline();
+            Ok((off.then_some(mech::NO_WEB_REQUEST_S), off.then_some(mech::NO_WEB_LOAD_APPEARANCE_FRAMES)))
+        })?,
+    )?;
     // The chat step's per-frame reads, natively (players_chat.luau
     // `source_of`, `server_sources`): every frame it looked through each
     // channel's children for each player (an Instance made for every child,
@@ -2028,9 +2264,16 @@ M.GetTranslatorForLocaleAsync = function(self, locale)
     local s
     if type(locale) == "string" then s = locale
     elseif type(locale) == "table" then s = "{}"
+    -- (an Instance casts as its type: REE translator_wait "locale instance
+    -- ok … instance")
+    elseif typeof(locale) == "Instance" then s = "Instance"
     else s = tostring(locale) end
     if #s < 2 then error("Too few characters in locale id!", 0) end
-    task.wait()
+    -- The request waits for the experience's table, which an unpublished
+    -- place never has, until it gives up (REE translator_wait "locale fr-fr
+    -- ok … after 10.0 s", on a client and a server alike; arg_checks
+    -- "translator-for-locale 3 pending").
+    if game.GameId == 0 then task.wait(10) else task.wait() end
     return __rs_pc_translator(nil, s)
 end
 -- The player's country from their locale (Studio's test player: US).
@@ -2735,8 +2978,9 @@ mod tests {
         };
         let old = session();
         let new = session();
-        // (command-bar identity: a game script can't create a Player)
-        crate::runtime::security::with_main_identity(&old.lua, crate::runtime::security::COMMAND, || {
+        // (CoreScript identity: neither a game script nor the command bar may
+        // create a Player, REE identity_four "new Player error ... WritePlayer")
+        crate::runtime::security::with_main_identity(&old.lua, crate::runtime::security::CORE, || {
             old.lua
                 .load(
                     r#"

@@ -459,7 +459,7 @@ fn toolbar_button_and_action_fire_from_the_harness() {
         local m = plugin:GetMouse()
         print("mouse", m.ClassName, m.Name, m.X, m.Y, m == plugin:GetMouse())
         local info = DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, true, false, 300, 200, 100, 80)
-        print("info", tostring(info), info.FloatingXSize, pcall(function() return info.InitialDockState end))
+        print("info", tostring(info), pcall(function() return info.FloatingXSize end))
         local w = plugin:CreateDockWidgetPluginGui("W", info)
         print("widget", w.ClassName, w.Name, w.Title, w.Enabled, w.Parent and w.Parent.Name)
         "#,
@@ -476,7 +476,7 @@ fn toolbar_button_and_action_fire_from_the_harness() {
     assert!(has(&out, "dup false This plugin cannot create more than one PluginAction with id: \"act\""), "{out:#?}");
     assert!(has(&out, "mouse PluginMouse Instance -1 -1 true"), "{out:#?}");
     assert!(
-        has(&out, "info InitialDockState:Float InitialEnabled:1 InitialEnabledShouldOverrideRestore:0 FloatingXSize:300 FloatingYSize:200 MinWidth:100 MinHeight:80 300 false 'InitialDockState' is not a valid member of DockWidgetPluginGuiInfo"),
+        has(&out, "info InitialDockState:Float InitialEnabled:1 InitialEnabledShouldOverrideRestore:0 FloatingXSize:300 FloatingYSize:200 MinWidth:100 MinHeight:80 false 'FloatingXSize' is not a valid member of DockWidgetPluginGuiInfo"),
         "{out:#?}"
     );
     assert!(has(&out, "widget DockWidgetPluginGui PluginGui  true PluginGuiService"), "{out:#?}");
@@ -912,13 +912,13 @@ fn builtin_plugin_round2_apis_and_security_gates() {
             pbtn:SetDropdownActive(true)
             pbtn:SetDropdownActive(false)
 
-            -- SecurityCapabilities global
+            -- SecurityCapabilities global (Add and Remove answer a new set)
             local caps = SecurityCapabilities.new(Enum.SecurityCapability.Basic, Enum.SecurityCapability.RunClientScript)
             assert(caps:Contains(Enum.SecurityCapability.Basic))
-            caps:Remove(Enum.SecurityCapability.Basic)
-            assert(not caps:Contains(Enum.SecurityCapability.Basic))
-            caps:Add(Enum.SecurityCapability.Basic)
-            assert(caps:Contains(Enum.SecurityCapability.Basic, Enum.SecurityCapability.RunClientScript))
+            local less = caps:Remove(Enum.SecurityCapability.Basic)
+            assert(not less:Contains(Enum.SecurityCapability.Basic) and caps:Contains(Enum.SecurityCapability.Basic))
+            local more = less:Add(Enum.SecurityCapability.Basic)
+            assert(more:Contains(Enum.SecurityCapability.Basic, Enum.SecurityCapability.RunClientScript))
 
             -- Plugin callback assignment (Toolbox drag)
             plugin.ProcessAssetInsertionDrag = function() return true end

@@ -311,6 +311,7 @@ pub fn run() -> eframe::Result<()> {
     let mut result = None;
     let mut headless = false;
     let mut no_render = false;
+    let mut device_scale: Option<f32> = None;
     let mut show_core_ui: Option<bool> = None;
     let mut multi_clients: Option<usize> = None;
     let mut args = argv.iter().skip(1).cloned();
@@ -510,12 +511,22 @@ pub fn run() -> eframe::Result<()> {
                 headless = true;
                 no_render = true;
             }
+            "--device-scale" => {
+                let v = args.next().unwrap_or_default();
+                match offscreen::parse_device_scale(&v) {
+                    Some(s) => device_scale = Some(s),
+                    None => {
+                        eprintln!("--device-scale: can't read {v:?} (a scale above 0, at most 8: 1.5, 2)");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--show-core-ui" => show_core_ui = Some(true),
             "--hide-core-ui" | "--no-core-ui" => show_core_ui = Some(false),
             // (read at the start of main)
             "--audio" | "--play" | "--play-only" | "--no-ui" => {}
             "-h" | "--help" => {
-                println!("usage: rustudio-player [PLACE] [--clients N | --play-multi N] [--luau server|client[:N] FILE@S] [--headless | --no-render] [--seconds N] [--result FILE]");
+                println!("usage: rustudio-player [PLACE] [--clients N | --play-multi N] [--luau server|client[:N] FILE@S] [--headless | --no-render] [--device-scale S] [--seconds N] [--result FILE]");
                 println!("       rustudio-player [PLACE] --play-host IP:PORT --play-invite NEW_FILE");
                 println!("       rustudio-player --play-connect IP:PORT --play-invite FILE");
                 return Ok(());
@@ -527,6 +538,7 @@ pub fn run() -> eframe::Result<()> {
             _ => open = Some(PathBuf::from(a)),
         }
     }
+    if device_scale.is_some() && !headless { invalid("--device-scale: only with --headless or --no-render (a window takes its display's scale)"); }
     if invite.is_some() && network_addr.is_none() { invalid("--play-invite requires --play-host or --play-connect"); }
     let network = network_addr.map(|(hosting, addr)| {
         let path = invite.as_ref().unwrap_or_else(|| invalid("--play-invite FILE is required"));
@@ -625,7 +637,12 @@ pub fn run() -> eframe::Result<()> {
         let code = offscreen::run(
             wgpu_options,
             // (RUSTUDIO_HEADLESS_HZ paces a bench too: frame work at a display's rate)
-            offscreen::Options { size: [width, height], render: !no_render, paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some() },
+            offscreen::Options {
+                size: [width, height],
+                render: !no_render,
+                paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some(),
+                scale: device_scale.unwrap_or(1.0),
+            },
             move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo, multi_clients, network),
             PlayerApp::frame,
         );

@@ -92,6 +92,7 @@ use rbx_dom_weak::types::Ref;
 #[path = "world.rs"] pub mod world;
 #[path = "geometry.rs"] pub mod geometry;
 #[path = "gui_input.rs"] pub mod gui_input;
+#[path = "style_wire.rs"] pub mod style_wire;
 #[path = "media.rs"] pub mod media;
 #[path = "services.rs"] pub mod services;
 #[path = "players_chat.rs"] pub mod players_chat;

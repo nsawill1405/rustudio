@@ -255,7 +255,7 @@ pub fn discovery_config_for_harness(
     harness: &crate::app::Harness,
     interactive: bool,
 ) -> DiscoveryConfig {
-    let deterministic = std::env::var_os("RUSTUDIO_DETERMINISTIC").is_some();
+    let deterministic = rustudio_core::deterministic();
     let env_no_addons = env_disables_addons(std::env::var("RUSTUDIO_NO_ADDONS").ok().as_deref());
     DiscoveryConfig {
         interactive,

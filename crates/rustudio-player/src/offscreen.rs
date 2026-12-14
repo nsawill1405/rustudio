@@ -13,6 +13,11 @@
 //! Frames are paced at 60 Hz (a display's vsync, which a windowed test run
 //! gets from gamescope), or at `RUSTUDIO_HEADLESS_HZ`, except under --bench
 //! without it, which measures unpaced.
+//!
+//! `--device-scale S` draws at a device pixel scale, as a Roblox client on a
+//! HiDPI display: the GUI lays out in the `--window WxH` logical points and
+//! the frame (and every shot) is W × S by H × S device px, the egui pixels
+//! per point being S.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,9 +25,18 @@ use std::time::{Duration, Instant};
 use egui_wgpu::wgpu;
 
 pub struct Options {
+    /// The window in logical points (`--window WxH`).
     pub size: [u32; 2],
     pub render: bool,
     pub paced: bool,
+    /// Device px per logical point (`--device-scale`, 1 without it).
+    pub scale: f32,
+}
+
+/// `--device-scale S`: a positive device pixel scale up to 8 (Roblox
+/// clients run at 1, 1.25, 1.5, 2, 3 ...).
+pub fn parse_device_scale(v: &str) -> Option<f32> {
+    v.parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0 && *s <= 8.0)
 }
 
 /// The wgpu device as eframe would make it (rustudio's limits and
@@ -125,7 +139,13 @@ pub fn run<A: eframe::App>(
     };
     let atlas_device_limit = rs.as_ref().map(|rs| rs.device.limits().max_texture_dimension_2d as usize);
     let mut font_limit = None;
-    let size = [opts.size[0].max(1), opts.size[1].max(1)];
+    let scale = if opts.scale.is_finite() && opts.scale > 0.0 { opts.scale } else { 1.0 };
+    // (device px: the window's logical points times the scale)
+    let size = [
+        ((opts.size[0].max(1) as f32 * scale).round() as u32).max(1),
+        ((opts.size[1].max(1) as f32 * scale).round() as u32).max(1),
+    ];
+    let points = egui::vec2(size[0] as f32 / scale, size[1] as f32 / scale);
     let frame = rs.as_ref().map(|rs| target(rs, size));
     let mut app = make(&ctx, rs.clone());
     let start = Instant::now();
@@ -140,10 +160,7 @@ pub fn run<A: eframe::App>(
     let mut events: Vec<egui::Event> = vec![egui::Event::WindowFocused(true)];
     loop {
         let mut raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(size[0] as f32, size[1] as f32),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
             time: Some(start.elapsed().as_secs_f64()),
             predicted_dt: period.as_secs_f32(),
             max_texture_side: font_limit,
@@ -153,11 +170,11 @@ pub fn run<A: eframe::App>(
         };
         {
             let v = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
-            v.native_pixels_per_point = Some(1.0);
+            v.native_pixels_per_point = Some(scale);
             v.focused = Some(true);
             v.inner_rect = raw.screen_rect;
             v.outer_rect = raw.screen_rect;
-            v.monitor_size = Some(egui::vec2(size[0] as f32, size[1] as f32));
+            v.monitor_size = Some(points);
         }
         app.raw_input_hook(&ctx, &mut raw);
         let mut out = ctx.run_ui(raw, |ui| {

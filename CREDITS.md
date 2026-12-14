@@ -61,6 +61,23 @@ GUI measurements (top bar inset, text widths) were taken from Studio in
 an offline Studio; Place A' own notes on its uploads (Shared/GunMeshes, GrenadeArt)
 confirmed how Roblox places imported FBX meshes.
 
+## r-engine, r-object and r-interface
+
+rustudio's parity work uses the Anime-Vanguards projects
+[r-engine](https://github.com/Anime-Vanguards/r-engine),
+[r-object](https://github.com/Anime-Vanguards/r-object) and
+[r-interface](https://github.com/Anime-Vanguards/r-interface) (each
+© 2026 its authors, GPL-2.0-or-later) as references for Roblox behaviour:
+r-engine's parity probes and their recorded Roblox outputs
+(`tools/parity/`) are what many of rustudio's engine behaviours are checked
+against. Some code is derived from r-engine and used here under GPL-3.0,
+with a notice at the top of each file:
+
+| rustudio file | Derived from (r-engine) |
+|---|---|
+| `crates/rustudio-engine/src/runtime_json.rs` (JSONEncode number writer, JSONDecode parser and typed objects) | `src/services/json.rs` |
+| `crates/rustudio-physics/src/query_shapes.rs` (wedge/corner-wedge hull and truss ray tests) | `src/world/convex.rs`, `src/world/query.rs` |
+
 ## Bundled third-party art
 
 | What | Licence | Used for |

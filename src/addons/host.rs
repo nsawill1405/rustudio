@@ -790,7 +790,7 @@ pub struct AddonHost {
 impl Default for AddonHost {
     fn default() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
-        let persist_storage = std::env::var_os("RUSTUDIO_DETERMINISTIC").is_none()
+        let persist_storage = !rustudio_core::deterministic()
             || std::env::var_os("RUSTUDIO_ADDON_STORAGE_DIR").is_some();
         #[cfg(target_arch = "wasm32")]
         let persist_storage = true;

@@ -103,8 +103,26 @@ fn tool_has_required_handle(d: &Document, tool: Ref) -> bool {
 
 struct Walk {
     target: Vec3,
+    /// When the 8 s clock started, moved on by the time it stood paused.
     since: f64,
     side: Side,
+    /// The play time the walk was last stepped.
+    last: f64,
+    /// Whether its Humanoid has had a root since the walk began.
+    had_root: bool,
+}
+
+/// Whether `r` is in the Workspace.
+fn under_workspace(d: &Document, r: Ref) -> bool {
+    let Some(ws) = d.workspace() else { return false };
+    let mut c = r;
+    while let Some(i) = d.dom.get_by_ref(c) {
+        if c == ws {
+            return true;
+        }
+        c = i.parent();
+    }
+    false
 }
 
 fn listener_velocity(previous: Option<(Vec3, f64)>, pos: Vec3, now: f64) -> Vec3 {
@@ -866,6 +884,22 @@ impl Game {
                 }
                 None
             });
+            // A player with no client of this session (a loopback run's
+            // joined one): it stays about a second, then leaves as any
+            // leaving player (REE services/players.rs kick, network_step;
+            // loopback/player_leaving "left about a second after the call").
+            if target_slot.is_none() {
+                if let Some(kr) = kicked_ref {
+                    self.with_side(Side::Server, |rt, _, _| {
+                        if let Ok(f) = rt.lua.globals().get::<mlua::Function>("__rs_kick_leave") {
+                            if let Err(e) = f.call::<()>(rt.inst(kr)) {
+                                rt.report_error(&e);
+                            }
+                        }
+                    });
+                }
+                return;
+            }
             let prev_slot = self.play.as_ref().map(|s| s.active_client).unwrap_or(0);
             if let Some(slot_idx) = target_slot {
                 self.swap_client(slot_idx);
@@ -901,21 +935,29 @@ impl Game {
                         rt.dispatch();
                     }
                 });
+                // (with other clients the leave fires CharacterRemoving:
+                // `finalize_kicked_multi_clients`)
                 let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
-                if let Some(m) = model {
+                let multi = self.play.as_ref().is_some_and(|s| s.client_count > 1);
+                if let Some(m) = model.filter(|_| !multi) {
                     self.fire_character_removing(m);
                 }
                 let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");
                 if let Some(ps) = players {
-                    self.with_side(Side::Server, |rt, _, _| {
-                        let reason = rt
-                            .lua
-                            .load("return Enum.PlayerExitReason.CreatorKick")
-                            .eval::<Value>()
-                            .unwrap_or(Value::Nil);
-                        rt.fire(ps, "PlayerRemoving", vec![rt.inst(kicked_player), reason]);
-                        rt.dispatch();
-                    });
+                    // (with other clients, the server's comes at the leave:
+                    // `finalize_kicked_multi_clients`)
+                    let multi = self.play.as_ref().is_some_and(|s| s.client_count > 1);
+                    if !multi {
+                        self.with_side(Side::Server, |rt, _, _| {
+                            let reason = rt
+                                .lua
+                                .load("return Enum.PlayerExitReason.CreatorKick")
+                                .eval::<Value>()
+                                .unwrap_or(Value::Nil);
+                            rt.fire(ps, "PlayerRemoving", vec![rt.inst(kicked_player), reason]);
+                            rt.dispatch();
+                        });
+                    }
                     let client_pair = self.play.as_ref().and_then(|s| {
                         Some((s.map.s2c.get(&ps).copied()?, s.map.s2c.get(&kicked_player).copied()?))
                     });
@@ -984,6 +1026,22 @@ impl Game {
         });
         if let (Some(c), Some(cp)) = (self.client_of(server_target), self.client_of(player)) {
             self.with_side(Side::Client, |rt, _, _| rt.fire(c, &ev, vec![rt.inst(cp)]));
+        }
+    }
+
+    /// Unequipped on the server's tool now, and on the client's copy once
+    /// the move that unequipped it has replicated, unless the copy's own
+    /// move out of the character fired it then (`ClientArrival`; REE
+    /// loopback/character_equipped "out: ChildRemoved A@0, A Unequipped in
+    /// Backpack@0").
+    fn fire_unequipped(&mut self, tool: Ref) {
+        self.with_side(Side::Server, |rt, _, _| rt.fire(tool, "Unequipped", vec![]));
+        self.queue_client_unequipped(tool);
+    }
+
+    fn queue_client_unequipped(&mut self, tool: Ref) {
+        if let Some(s) = self.play.as_mut() {
+            s.arrivals.push(super::ClientArrival { idx: s.active_client, unequips: vec![tool], ..Default::default() });
         }
     }
 
@@ -1326,6 +1384,81 @@ impl Game {
         });
     }
 
+    /// A client's EquipTool / UnequipTools at the server's receive point
+    /// (`receive_point`), for the client in front. A client may only
+    /// equip a tool from its own Backpack or straight from the Workspace.
+    pub(super) fn server_equip(&mut self, tool: Option<Ref>, by_parent: bool) {
+        match tool {
+            Some(t) => {
+                let p = self.doc.dom.get_by_ref(t).map(|i| i.parent());
+                // (the client dropped the tool it held: REE services/tools.rs
+                // "A client's own tools", a drop with CanBeDropped on)
+                if by_parent && p.is_some() && p == self.character_model() {
+                    if self.play.as_ref().and_then(|s| s.game.equipped.as_ref()).is_some_and(|e| e.tool == t) {
+                        self.drop_held_tool();
+                    }
+                    return;
+                }
+                if p != self.backpack() && p != self.doc.workspace() {
+                    return;
+                }
+                // (a Parent write puts a second tool in beside the one held:
+                // both stay equipped, REE services/tools.rs "Several")
+                if by_parent && self.holds_another(t) {
+                    if let Some(model) = self.character_model() {
+                        self.with_side(Side::Server, |rt, _, _| {
+                            rt.set_client_tool_move(true);
+                            rt.apply_parent(t, model);
+                            rt.set_client_tool_move(false);
+                        });
+                    }
+                    return;
+                }
+                // (the client's grip of an equip from its Backpack comes with
+                // the move: REE services/tools.rs "A client's own tools")
+                self.with_side(Side::Server, |rt, _, _| rt.set_client_tool_move(true));
+                self.equip_tool(t);
+                self.with_side(Side::Server, |rt, _, _| rt.set_client_tool_move(false));
+                // Its tool hears Equipped now with the client's PlayerMouse.
+                self.tell_client_equipped();
+            }
+            None => {
+                self.unequip_tool();
+                if by_parent {
+                    return;
+                }
+                // (UnequipTools takes every tool the character holds, a second
+                // one a Parent write put in too: REE services/tools.rs
+                // "Several")
+                let (Some(model), Some(pack)) = (self.character_model(), self.backpack()) else { return };
+                let rest: Vec<Ref> = self
+                    .doc
+                    .dom
+                    .get_by_ref(model)
+                    .map(|m| m.children().iter().copied().filter(|&c| self.doc.class_of(c).is_some_and(|k| k == "Tool")).collect())
+                    .unwrap_or_default();
+                if !rest.is_empty() {
+                    self.with_side(Side::Server, |rt, _, _| {
+                        rt.set_client_tool_move(true);
+                        for t in rest {
+                            rt.apply_parent(t, pack);
+                        }
+                        rt.set_client_tool_move(false);
+                    });
+                }
+            }
+        }
+    }
+
+    /// Whether the character holds an equipped tool other than `tool`.
+    fn holds_another(&self, tool: Ref) -> bool {
+        let model = self.character_model();
+        self.play
+            .as_ref()
+            .and_then(|s| s.game.equipped.as_ref())
+            .is_some_and(|e| e.tool != tool && model.is_some() && self.doc.dom.get_by_ref(e.tool).map(|i| i.parent()) == model)
+    }
+
     /// Tells the client tool it was equipped once it has replicated: with
     /// or without a mouse over the view (a hotbar key with the pointer
     /// elsewhere, or a LockCenter grab not yet begun, still equips).
@@ -1337,18 +1470,31 @@ impl Game {
                 .filter(|e| !e.client_told)
                 .map(|e| e.tool)
         });
-        let Some(ct) = pending.and_then(|t| self.client_of(t)) else {
+        let Some((t, ct)) = pending.and_then(|t| Some((t, self.client_of(t)?))) else {
             return;
         };
-        let Some(s) = self.play.as_mut() else { return };
-        if let Some(e) = s.game.equipped.as_mut() {
-            e.client_told = true;
-        }
-        self.with_side(Side::Client, |rt, _, _| {
-            let m = rt.begin_tool_mouse();
-            rt.fire(ct, "Equipped", vec![m]);
-            rt.dispatch();
+        // (once the move that equipped it has replicated: the copy where
+        // the server's tool is, after its ChildAdded; REE loopback/
+        // character_equipped "ChildAdded C@0, C Equipped (1) in Model@0")
+        let told = self.with_side(Side::Client, |rt, server, map| {
+            let sp = server.and_then(|d| d.dom.get_by_ref(t)).map(|i| i.parent());
+            let cp = rt.world_mut().and_then(|w| w.d().dom.get_by_ref(ct).map(|i| i.parent()));
+            if sp.and_then(|sp| map.s2c.get(&sp).copied()) != cp {
+                return false;
+            }
+            // (the copy's own move fired it already: once only)
+            if !rt.take_equipped_fired(ct) {
+                let m = rt.begin_tool_mouse();
+                rt.fire(ct, "Equipped", vec![m]);
+                rt.dispatch();
+            }
+            true
         });
+        if told == Some(true) {
+            if let Some(e) = self.play.as_mut().and_then(|s| s.game.equipped.as_mut()) {
+                e.client_told = true;
+            }
+        }
     }
 
     fn end_client_tool_mouse(&mut self) {
@@ -1434,6 +1580,13 @@ impl Game {
         let server_authority = self.server_authority();
         for (h, target) in reqs.move_to {
             if let Some(idx) = target_client_for(h, self) {
+                // A player's character walks through its controller, which
+                // ends the walk itself: no script-move stop for it.
+                self.with_side(side, |rt, _, _| {
+                    if let Some(mut w) = rt.world_mut() {
+                        w.walking.remove(&h);
+                    }
+                });
                 self.swap_client(idx);
                 if side == Side::Client && self.character_server_owned() {
                     continue;
@@ -1444,7 +1597,7 @@ impl Game {
             } else {
                 let now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
                 if let Some(s) = self.play.as_mut() {
-                    s.game.walks.insert(h, Walk { target, since: now, side });
+                    s.game.walks.insert(h, Walk { target, since: now, side, last: now, had_root: false });
                 }
             }
         }
@@ -1490,12 +1643,24 @@ impl Game {
                 }
             }
         }
-        for (h, tool) in reqs.equip {
+        for (h, tool, by_parent) in reqs.equip {
             let Some(idx) = target_client_for(h, self) else {
                 continue;
             };
             self.swap_client(idx);
-            if side == Side::Client {
+            // (a client's drop into the Workspace: its server drops its copy
+            // at the receive point; a client-only tool's is the client's)
+            let dropped = side == Side::Client
+                && by_parent
+                && tool.is_some_and(|t| {
+                    self.play.as_ref().and_then(|s| s.other_doc.as_ref()).is_some_and(|cd| {
+                        cd.workspace().is_some() && cd.dom.get_by_ref(t).map(|i| i.parent()) == cd.workspace()
+                    })
+                });
+            if dropped && tool.is_some_and(|t| self.server_of(t).is_none()) {
+                continue;
+            }
+            if side == Side::Client && !dropped {
                 match tool {
                     Some(t) if self.server_of(t).is_none() => {
                         self.equip_client_tool(t);
@@ -1505,26 +1670,23 @@ impl Game {
                     _ => self.unequip_client_tool(true),
                 }
             }
-            let tool = match (side, tool) {
-                (Side::Client, Some(t)) => {
-                    let st = self.server_of(t);
-                    // Client may only replicate equipping tools from its own Backpack or Workspace directly.
-                    let allowed = st.is_some_and(|st| {
-                        let p = self.doc.dom.get_by_ref(st).map(|i| i.parent());
-                        p == self.backpack() || p == self.doc.workspace()
-                    });
-                    if allowed { st } else { continue }
+            if side == Side::Client {
+                // (the server takes it at its receive point, with what the
+                // client sent before it: `server_equip`)
+                let tool = tool.and_then(|t| self.server_of(t));
+                if let Some(s) = self.play.as_mut() {
+                    s.server_equips.push((idx, tool, by_parent));
                 }
-                (_, t) => t,
-            };
+                continue;
+            }
             match tool {
+                // (one a later UnequipTools in the same frame already took
+                // out stays out: REE loopback/character_equipped "existing,
+                // gone, heard 6 frames on")
                 Some(t) => {
-                    self.equip_tool(t);
-                    // A client script's EquipTool: its tool hears Equipped
-                    // now (Studio fires it right after the call) with the
-                    // client's PlayerMouse.
-                    if side == Side::Client {
-                        self.tell_client_equipped();
+                    let model = self.doc.dom.get_by_ref(h).map(|i| i.parent());
+                    if model.is_some() && self.doc.dom.get_by_ref(t).map(|i| i.parent()) == model && !(by_parent && self.holds_another(t)) {
+                        self.equip_tool(t);
                     }
                 }
                 None => self.unequip_tool(),
@@ -1681,8 +1843,10 @@ impl Game {
             });
         }
         self.with_side(Side::Server, |rt, _, _| {
-            let m = rt.begin_tool_mouse();
-            rt.fire(tool, "Equipped", vec![m]);
+            if !rt.take_equipped_fired(tool) {
+                let m = rt.begin_tool_mouse();
+                rt.fire(tool, "Equipped", vec![m]);
+            }
         });
     }
 
@@ -1721,8 +1885,10 @@ impl Game {
             if !in_hand {
                 rt.apply_parent(tool, model);
             }
-            let m = rt.begin_tool_mouse();
-            rt.fire(tool, "Equipped", vec![m]);
+            if !rt.take_equipped_fired(tool) {
+                let m = rt.begin_tool_mouse();
+                rt.fire(tool, "Equipped", vec![m]);
+            }
         });
     }
 
@@ -1742,7 +1908,10 @@ impl Game {
             if let (true, Some(bp)) = (to_backpack, bp) {
                 rt.apply_parent(tool, bp);
             }
-            rt.fire(tool, "Unequipped", vec![]);
+            // (its move out of the character fired it already: once only)
+            if !rt.take_unequipped_fired(tool) {
+                rt.fire(tool, "Unequipped", vec![]);
+            }
             rt.end_tool_mouse();
         });
     }
@@ -1847,7 +2016,9 @@ impl Game {
         });
         // Also detect client-side unequip of a server-backed tool so its scoped
         // PlayerMouse disconnects immediately instead of firing while unequipped.
-        let held_client = s
+        // (Until the move that equipped it has reached the client, its copy is
+        // where it was: a Workspace tool the server equips is no drop.)
+        let held_client = !e.client_told || s
             .other_doc
             .as_ref()
             .zip(model.and_then(|m| s.map.s2c.get(&m).copied()))
@@ -1884,7 +2055,7 @@ impl Game {
             s.physics.refresh(parts);
         }
         if self.doc.exists(e.tool) {
-            self.fire_both(e.tool, "Unequipped");
+            self.fire_unequipped(e.tool);
         }
         self.end_client_tool_mouse();
     }
@@ -2162,7 +2333,14 @@ impl Game {
                 self.with_side(Side::Server, |rt, _, _| rt.apply_parent(e.tool, bp));
             }
         }
-        self.fire_both(e.tool, "Unequipped");
+        let already = self
+            .with_side(Side::Server, |rt, _, _| rt.take_unequipped_fired(e.tool))
+            .unwrap_or(false);
+        if !already {
+            self.fire_unequipped(e.tool);
+        } else {
+            self.queue_client_unequipped(e.tool);
+        }
         self.end_client_tool_mouse();
     }
 
@@ -2210,7 +2388,10 @@ impl Game {
                 s.physics.refresh(parts);
                 s.game.dropped_tools.insert(e.tool, now);
             }
-            self.fire_both(e.tool, "Unequipped");
+            // (the move out of the character fired it already: once only)
+            if self.with_side(Side::Server, |rt, _, _| rt.take_unequipped_fired(e.tool)) != Some(true) {
+                self.fire_unequipped(e.tool);
+            }
             self.end_client_tool_mouse();
             return;
         }
@@ -3192,23 +3373,34 @@ impl Game {
         let now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
 
         // NPC Humanoid:MoveTo.
-        let walks: Vec<(Ref, Vec3, f64, Side)> = self
+        let walks: Vec<(Ref, Vec3, f64, Side, f64, bool)> = self
             .play
             .as_ref()
             .map(|s| {
                 s.game
                     .walks
                     .iter()
-                    .map(|(h, w)| (*h, w.target, w.since, w.side))
+                    .map(|(h, w)| (*h, w.target, w.since, w.side, w.last, w.had_root))
                     .collect()
             })
             .unwrap_or_default();
         let mut finished: Vec<(Ref, bool, Side)> = Vec::new();
-        for (h, target, since, side) in walks {
-            let (root_opt, pos_opt, live_target, speed) = if side == Side::Client {
+        for (h, target, since, side, last, had_root) in walks {
+            // A script's move of its root stopped the walk in the engine
+            // (anim::stop_walks_rooted_at, which fired MoveToFinished).
+            let live = self
+                .with_side(side, |rt, _, _| rt.world_mut().is_some_and(|w| w.walking.contains(&h)))
+                .unwrap_or(false);
+            if !live {
+                if let Some(s) = self.play.as_mut() {
+                    s.game.walks.remove(&h);
+                }
+                continue;
+            }
+            let (root_opt, pos_opt, live_target, speed, hum_in_ws) = if side == Side::Client {
                 self.with_side(Side::Client, |rt, _, _| {
                     let Ok(w) = rustudio_engine::runtime::world(&rt.lua) else {
-                        return (None, None, None, mech::WALK_SPEED);
+                        return (None, None, None, mech::WALK_SPEED, None);
                     };
                     let doc = w.d();
                     let parent = doc.dom.get_by_ref(h).map(|i| i.parent()).unwrap_or_else(Ref::none);
@@ -3228,15 +3420,7 @@ impl Game {
                     };
                     let lt = match wp {
                         Some(pr) => {
-                            let in_ws = doc.workspace().is_some_and(|ws| {
-                                let mut c = pr;
-                                while let Some(i) = doc.dom.get_by_ref(c) {
-                                    if c == ws { return true; }
-                                    c = i.parent();
-                                }
-                                false
-                            });
-                            if !doc.exists(pr) || !in_ws {
+                            if !doc.exists(pr) || !under_workspace(doc, pr) {
                                 None
                             } else if let Some(xf) = rustudio_render::scene::xform_of(doc, pr) {
                                 let lp = rustudio_render::scene::vec3_of(doc.prop(h, "WalkToPoint")).unwrap_or(Vec3::ZERO);
@@ -3247,9 +3431,9 @@ impl Game {
                         }
                         None => Some(target),
                     };
-                    (root, pos, lt, spd)
+                    (root, pos, lt, spd, doc.exists(h).then(|| under_workspace(doc, h)))
                 })
-                .unwrap_or((None, None, None, mech::WALK_SPEED))
+                .unwrap_or((None, None, None, mech::WALK_SPEED, None))
             } else {
                 let root = self.npc_root(h);
                 let pos = root.and_then(|r| rustudio_render::scene::xform_of(&self.doc, r).map(|x| x.pos));
@@ -3260,15 +3444,7 @@ impl Game {
                 };
                 let lt = match wp {
                     Some(pr) => {
-                        let in_ws = self.doc.workspace().is_some_and(|ws| {
-                            let mut c = pr;
-                            while let Some(i) = self.doc.dom.get_by_ref(c) {
-                                if c == ws { return true; }
-                                c = i.parent();
-                            }
-                            false
-                        });
-                        if !self.doc.exists(pr) || !in_ws {
+                        if !self.doc.exists(pr) || !under_workspace(&self.doc, pr) {
                             None
                         } else if let Some(xf) = rustudio_render::scene::xform_of(&self.doc, pr) {
                             let lp = rustudio_render::scene::vec3_of(self.doc.prop(h, "WalkToPoint")).unwrap_or(Vec3::ZERO);
@@ -3279,10 +3455,37 @@ impl Game {
                     }
                     None => Some(target),
                 };
-                (root, pos, lt, spd)
+                (root, pos, lt, spd, self.doc.exists(h).then(|| under_workspace(&self.doc, h)))
             };
+            // The 8 s clock runs only while the Humanoid is in the Workspace
+            // with a root to step: out of it, or before it ever had a root,
+            // the walk waits; losing the root it had ends the walk reached
+            // (REE tools/parity/expected/humanoid_move_to.txt: "out for 2 s",
+            // "a root at 2 s", "stored", "root destroyed").
+            let Some(hum_in_ws) = hum_in_ws else {
+                if let Some(s) = self.play.as_mut() {
+                    s.game.walks.remove(&h);
+                }
+                self.with_side(side, |rt, _, _| {
+                    if let Some(mut w) = rt.world_mut() {
+                        w.walking.remove(&h);
+                    }
+                });
+                continue;
+            };
+            let since = if !hum_in_ws || (root_opt.is_none() && !had_root) { since + (now - last) } else { since };
+            if let Some(w) = self.play.as_mut().and_then(|s| s.game.walks.get_mut(&h)) {
+                w.since = since;
+                w.last = now;
+                w.had_root |= root_opt.is_some();
+            }
+            if !hum_in_ws {
+                continue;
+            }
             let Some(root) = root_opt else {
-                finished.push((h, true, side));
+                if had_root {
+                    finished.push((h, true, side));
+                }
                 continue;
             };
             let Some(live_target) = live_target else {
@@ -3331,8 +3534,23 @@ impl Game {
                 s.game.walks.remove(&h);
             }
             self.with_side(side, |rt, _, _| {
+                if let Some(mut w) = rt.world_mut() {
+                    w.walking.remove(&h);
+                }
                 rt.fire(h, "MoveToFinished", vec![Value::Boolean(reached)])
             });
+            if side != Side::Server {
+                continue;
+            }
+            // A client's copy of a server's Humanoid hears its walk end too,
+            // at its receive point (REE tools/parity/expected/loopback/
+            // humanoid_replication.txt "client: anchored MoveToFinished
+            // (true)"; `ClientArrival`).
+            if let Some(s) = self.play.as_mut() {
+                for idx in 0..s.client_count {
+                    s.arrivals.push(super::ClientArrival { idx, walks: vec![(h, reached)], ..Default::default() });
+                }
+            }
         }
 
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);

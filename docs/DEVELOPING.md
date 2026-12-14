@@ -73,11 +73,31 @@ rustudio place.rbxl --play --from-play --shots 5 --screenshot t.png \
 # --ldrag alt+X1,Y1>X2,Y2@S / alt+shift+… pinches / pans with two fingers:
 rustudio place.rbxl --play-only --window 1914x718 --device iphone_14 --portrait \
   --action device:xbox@8 --screenshot d.png --shot-after 10
+# A Roblox client at a device pixel scale (a HiDPI display, headless only):
+# the GUI lays out in the 1200x900 logical view (--click positions too) and
+# draws 1.5 device px per px, so the shots are 1800x1350. Text sizes, line
+# heights and TextBounds follow the device px as Roblox's do.
+rustudio place.rbxl --headless --play-only --window 1200x900 --device-scale 1.5 \
+  --screenshot hidpi.png --shot-after 2
 rustudio --write-corpus tools/fidelity/corpus   # regenerate the demo / control places
 cargo test --workspace           # unit tests (undo/redo, files, Luau runtime, physics, meshes, FBX, GUI, PKCE)
 ```
+`RUSTUDIO_DETERMINISTIC=1` makes a run reproducible, for comparing with REE:
+the Play VM's random seed is fixed, objects get ids in creation order, and
+neither the settings file nor the game-settings file is read or written.
+Off by default; only the value `1` enables it. Any other value no longer
+skips loading the settings file, as it did before.
 `RUSTUDIO_GUI_DEBUG=1` logs GUI clicks and remote calls to Output;
 `RUSTUDIO_NO_GUI=1` hides every GUI (to tell GUI from 3D in a picture).
+`RUSTUDIO_TEXT_SUBPIXEL` sets how GUI text advances from glyph to glyph.
+Unset or `off`, the default, gives whole-pixel text: each glyph's exact
+advance is rounded to a whole device pixel on its own. `on` (or `true`,
+`1`) gives quarter-pixel text: one pen runs through the whole text and only
+its position is rounded, so "11111" in Montserrat Bold at 18 px is 31 px
+where whole pixels give 30. Whole pixels are the default because the Roblox
+client captures rustudio is checked against were taken that way: RUR's
+text and layout datasets and REE's text probes (text_fit is 232 of 238 lines
+with whole pixels, 120 with the pen). The value is read once at startup.
 `RUSTUDIO_HEADLESS_HZ=144` paces a headless run (and a `--bench` with it,
 which is otherwise unpaced) at that display rate instead of 60 Hz, to see
 how Play behaves on a faster monitor.
@@ -85,6 +105,25 @@ how Play behaves on a faster monitor.
 one displayed frame to the next, for finding stutter: a line for each
 displayed frame, gameplay step and worker step
 (crates/rustudio-core/src/motion_trace.rs).
+`RUSTUDIO_PRESENT_TRACE=FILE` writes the window's frame timeline, for
+finding missed refreshes: per frame, when its redraw came, the UI pass,
+the swapchain acquire, submit and present, when the GPU finished it and,
+on Wayland, when and on which vblank the compositor showed it
+(`wp_presentation`), all in CLOCK_MONOTONIC µs (src/present_trace.rs).
+On Wayland the window paces its frames to that presentation clock: one
+frame starts each refresh, timed to be ready mid-refresh, while the frame
+before it may still be on its way to the screen (src/present_pacing.rs;
+without the protocol, winit's frame-callback pacing).
+`WGPU_ADAPTER_NAME=NAME` (wgpu's own variable) runs rustudio, windowed or
+`--headless`, on the GPU whose name contains NAME in any case, e.g. `7700S`
+or `780M` on a hybrid laptop; `vulkaninfo --summary` lists the names.
+Without it rustudio takes a discrete GPU before an integrated one, as
+Studio runs on the high-performance GPU of a hybrid laptop (observed: it
+uses the discrete GPU by default). A software rasterizer (llvmpipe, WARP)
+is taken only when no real GPU can draw, even if named;
+`WGPU_FORCE_FALLBACK_ADAPTER=1` picks it
+(crates/rustudio-render/src/gpu_caps.rs). The diagnostic log's
+`GPU:` line names the GPU in use.
 
 The `--bench` report (round 20) has, besides avg / 1%-low fps and the
 section timers per frame (`play_tick`, `p6b_lua`, `gui_walk`, `gui_mesh`,

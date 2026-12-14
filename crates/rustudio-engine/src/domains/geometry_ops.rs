@@ -1170,7 +1170,13 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
             Ok(MultiValue::new())
         }
         (c, "ApplyMesh") if c == "MeshPart" => {
-            let src = opt_inst(&a(0)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            // A null Object passes argument conversion; ApplyMesh itself
+            // rejects it alongside instances of the wrong class.
+            let source = a(0);
+            let src = match source {
+                Value::Nil => return Err(rt_err("ApplyMesh requires an MeshPart object")),
+                _ => opt_inst(&source).ok_or_else(|| rt_err("Unable to cast value to Object"))?,
+            };
             let props: Vec<(&str, Variant)> = {
                 let w = world(lua)?;
                 let d = w.d();

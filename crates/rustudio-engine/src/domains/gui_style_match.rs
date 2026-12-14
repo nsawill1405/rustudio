@@ -90,7 +90,8 @@ impl<'a> RootIndex<'a> {
             if skip_non_ui_class(cls.as_str()) {
                 continue;
             }
-            let is_styleable = *isa_cache
+            // Path2D accepts style rules but does not inherit GuiBase2d or UIBase.
+            let is_styleable = cls == "Path2D" || *isa_cache
                 .entry((cls, k_gui))
                 .or_insert_with(|| doc::is_a(cls.as_str(), "GuiBase2d"))
                 || *isa_cache
@@ -160,9 +161,18 @@ impl<'a> RootIndex<'a> {
     }
 
     fn gui_state_bit(&self, r: Ref) -> u8 {
-        // Idle=0, Hover=1, Press=2, NonInteractable=3
-        if matches!(self.d.prop(r, "Interactable"), Some(Variant::Bool(false))) {
-            return 1 << 3;
+        // Idle=0, Hover=1, Press=2, NonInteractable=3; NonInteractable while
+        // it or a GuiObject above it is not Interactable (REE style_reach
+        // "OffKid NonInteractable bsp=8", gui_input.luau compute_gui_state)
+        let mut cur = r;
+        while let Some(i) = self.d.dom.get_by_ref(cur) {
+            if !doc::is_a(&i.class, "GuiObject") {
+                break;
+            }
+            if matches!(self.d.prop(cur, "Interactable"), Some(Variant::Bool(false))) {
+                return 1 << 3;
+            }
+            cur = i.parent();
         }
         if self.pressed == Some(r) {
             return 1 << 2;
@@ -380,14 +390,8 @@ fn match_into(
                 let Some(pcls) = last.class else { continue };
                 let pkey = pseudo_key(pcls, last.name);
                 if group.segments.len() == 1 {
-                    // Lone `::Class` (or `> ::Class` / `>> ::Class`) applies to every
-                    // GuiBase2d in scope that accepts `pcls`.
-                    for ni in 0..idx.nodes.len() {
-                        let (r, cls) = (idx.nodes[ni].r, idx.nodes[ni].class);
-                        if idx.is_a(cls, k_gui_base) && selector::pseudo_takes(cls.as_str(), pcls.as_str()) {
-                            phits.push((r, pkey));
-                        }
-                    }
+                    // Lone `::Class` with no host segment does not match in Studio 0.747.
+                    continue;
                 } else {
                     let prefix = &group.segments[..group.segments.len() - 1];
                     let list = match idx.candidates_for(prefix.last().unwrap()) {
@@ -625,27 +629,34 @@ pub(crate) fn match_update(
     if full {
         node_keys.extend(st.nodes.keys().filter(|r| !old_nodes.contains_key(r)));
     }
-    let mut n = 0;
+    let mut changed: Vec<(Ref, Vec<u32>)> = Vec::new();
     for r in node_keys {
         let (was, now) = (emitted(old_nodes.get(&r)), emitted(st.nodes.get(&r)));
-        if was == now {
-            continue;
-        }
-        n += 1;
-        ch_inst.raw_set(n, inst_value(lua, r)?)?;
-        if now.is_empty() {
-            ch_rules.raw_set(n, false)?;
-        } else {
-            ch_rules.raw_set(n, lua.create_sequence_from(now)?)?;
+        if was != now {
+            changed.push((r, now));
         }
     }
-    let mut host_keys: Vec<Ref> = old_pseudo.keys().copied().collect();
+    if changed.len() > 1 {
+        post_order_sort(lua, &mut changed)?;
+    }
+    for (n, (r, now)) in changed.into_iter().enumerate() {
+        ch_inst.raw_set(n + 1, inst_value(lua, r)?)?;
+        if now.is_empty() {
+            ch_rules.raw_set(n + 1, false)?;
+        } else {
+            ch_rules.raw_set(n + 1, lua.create_sequence_from(now)?)?;
+        }
+    }
+    let mut host_keys: Vec<(Ref, ())> = old_pseudo.keys().map(|&r| (r, ())).collect();
     if full {
-        host_keys.extend(st.pseudo.keys().filter(|r| !old_pseudo.contains_key(r)));
+        host_keys.extend(st.pseudo.keys().filter(|r| !old_pseudo.contains_key(r)).map(|&r| (r, ())));
+    }
+    if host_keys.len() > 1 {
+        post_order_sort(lua, &mut host_keys)?;
     }
     let none: Vec<(Ustr, Vec<u32>)> = Vec::new();
     let mut n = 0;
-    for host in host_keys {
+    for (host, ()) in host_keys {
         let was = old_pseudo.get(&host).unwrap_or(&none);
         let now = st.pseudo.get(&host).unwrap_or(&none);
         let mut keys: Vec<Ustr> = was.iter().map(|e| e.0).collect();
@@ -666,6 +677,34 @@ pub(crate) fn match_update(
         }
     }
     Ok((ch_inst, ch_rules, ph_host, ph_cls, ph_rules, st.need_hover))
+}
+
+/// Puts style changes in tree post-order (an instance's descendants before
+/// it, siblings in child order) instead of hash order, so the warnings
+/// applying them raise come in a fixed order: Studio warns about a child
+/// UICorner's rule before its parent's (REE style_values "corner radius
+/// and a corner").
+fn post_order_sort<T>(lua: &Lua, items: &mut Vec<(Ref, T)>) -> mlua::Result<()> {
+    let w = world(lua)?;
+    let d = w.d();
+    let dom = &d.dom;
+    let path = |mut r: Ref| {
+        let mut path = Vec::new();
+        while let Some(p) = dom.get_by_ref(r).and_then(|i| dom.get_by_ref(i.parent())) {
+            path.push(p.children().iter().position(|&c| c == r).unwrap_or(0) as u32);
+            r = p.referent();
+        }
+        path.reverse();
+        path
+    };
+    let mut keyed: Vec<(Vec<u32>, (Ref, T))> = items.drain(..).map(|it| (path(it.0), it)).collect();
+    keyed.sort_by(|(a, _), (b, _)| match a.iter().zip(b).find(|(x, y)| x != y) {
+        Some((x, y)) => x.cmp(y),
+        // (one holds the other: the descendant's longer path goes first)
+        None => b.len().cmp(&a.len()),
+    });
+    items.extend(keyed.into_iter().map(|(_, it)| it));
+    Ok(())
 }
 
 /// Checks if a parsed selector has any root-anchored first segment (`>`).

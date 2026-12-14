@@ -134,8 +134,11 @@ impl Datatype {
                 Ok(Value::UserData(lua.create_userdata(LCatalogSearchParams { props })?))
             })
         } else if let Ok(k) = u.borrow::<LValueCurveKey>() {
-            let (time, interp, value) = (k.time, k.interp.clone(), pack(&k.value)?);
-            Arc::new(move |lua| Ok(Value::UserData(lua.create_userdata(LValueCurveKey { time, interp: interp.clone(), value: value.unpack(lua)? })?)))
+            let (time, interp, left, right, value) = (k.time, k.interp.clone(), k.left, k.right, pack(&k.value)?);
+            Arc::new(move |lua| {
+                let value = value.unpack(lua)?;
+                Ok(Value::UserData(lua.create_userdata(LValueCurveKey { time, interp: interp.clone(), value, left, right })?))
+            })
         } else if let Some((r, name)) = u
             .borrow::<LInstSignal>()
             .ok()

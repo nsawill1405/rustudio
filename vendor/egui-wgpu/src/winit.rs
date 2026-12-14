@@ -24,6 +24,38 @@ pub fn root_surface_uses_mailbox() -> bool {
     ROOT_SURFACE_MAILBOX.load(Ordering::Relaxed)
 }
 
+/// rustudio: a stage of painting the root window, for `RUSTUDIO_PRESENT_TRACE`
+/// (rustudio's src/present_trace.rs).
+#[derive(Debug)]
+pub enum PresentStage {
+    /// About to acquire the swapchain image.
+    Acquire,
+    /// The image is acquired.
+    Acquired,
+    /// The frame's commands are submitted.
+    Submitted(wgpu::SubmissionIndex),
+    /// About to present (after `pre_present_notify`).
+    Present,
+    /// `present` returned.
+    Presented,
+}
+
+/// rustudio: sees each [`PresentStage`] of the root window's paint.
+pub type PresentObserver = fn(PresentStage, &winit::window::Window, &RenderState);
+
+static PRESENT_OBSERVER: std::sync::OnceLock<PresentObserver> = std::sync::OnceLock::new();
+
+/// rustudio: installs the observer of the root window's paint stages.
+pub fn set_present_observer(observer: PresentObserver) {
+    let _ = PRESENT_OBSERVER.set(observer);
+}
+
+fn observe(root: bool, stage: PresentStage, window: &winit::window::Window, render_state: &RenderState) {
+    if root && let Some(observer) = PRESENT_OBSERVER.get() {
+        observer(stage, window, render_state);
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn is_windows_software_adapter(info: &wgpu::AdapterInfo) -> bool {
     let lower = info.name.to_ascii_lowercase();
@@ -994,6 +1026,8 @@ impl Painter {
             surface_state.needs_reconfigure = false;
         }
 
+        let root = surface_state.is_root;
+        observe(root, PresentStage::Acquire, window, render_state);
         let output_frame = {
             profiling::scope!("get_current_texture");
             // This is what vsync-waiting happens on my Mac.
@@ -1002,6 +1036,7 @@ impl Painter {
             vsync_sec += start.elapsed().as_secs_f32();
             output_frame
         };
+        observe(root, PresentStage::Acquired, window, render_state);
 
         let output_frame = match output_frame {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
@@ -1159,10 +1194,11 @@ impl Painter {
             profiling::scope!("Queue::submit");
             // wgpu doesn't document where vsync can happen. Maybe here?
             let start = web_time::Instant::now();
-            render_state
+            let submitted = render_state
                 .queue
                 .submit(core::iter::chain(user_cmd_bufs, [encoded]));
             vsync_sec += start.elapsed().as_secs_f32();
+            observe(root, PresentStage::Submitted(submitted), window, render_state);
         };
 
         // Ensure that the queue guard does not do unnecessary work when dropped
@@ -1192,6 +1228,7 @@ impl Painter {
         }
 
         window.pre_present_notify();
+        observe(root, PresentStage::Present, window, render_state);
 
         {
             profiling::scope!("present");
@@ -1200,6 +1237,7 @@ impl Painter {
             render_state.queue.present(output_frame);
             vsync_sec += start.elapsed().as_secs_f32();
         }
+        observe(root, PresentStage::Presented, window, render_state);
         surface_state.painted_frames = surface_state.painted_frames.saturating_add(1);
 
         vsync_sec

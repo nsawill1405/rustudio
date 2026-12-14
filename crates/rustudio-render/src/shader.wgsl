@@ -1663,7 +1663,8 @@ fn fs_decal_depth(in: PartOut) -> @location(0) vec4<f32> {
     if (mode == 2u) {
         if (ta * pd.color.a < 1.0) { discard; }
     } else if (mode == 4u && pd.color.a >= 0.999) {
-        if (ta * pd.vtint.a < 0.5) { discard; }
+        // Opaque mesh coverage follows the map, not the vertex opacity.
+        if (ta < 0.5) { discard; }
     } else {
         discard;
     }
@@ -2105,10 +2106,10 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         base = t.rgb * pd.color.rgb * vtint;
         if (translucent) { alpha = alpha * t.a; }
     } else if (mode == 4u) {
-        // SurfaceAppearance AlphaMode Transparency: texel x Color, blended
-        // by VARYING2.w x texel alpha at any Transparency (render.rs pass_of).
+        // Transparency maps contribute coverage even on opaque parts.
+        // Only translucent parts also take vertex alpha (applied above).
         base = select(t.rgb * in_emissive_albedo * vtint, sa_raw * sa_raw, surface);
-        alpha = pd.color.a * pd.vtint.a * t.a;
+        alpha = alpha * t.a;
     }
     // Performance > Shading detail: Low skips the material atlas below and
     // takes part_shade_low after the box faces' surfaces. Glass, water and

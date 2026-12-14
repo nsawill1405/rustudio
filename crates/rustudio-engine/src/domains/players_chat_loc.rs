@@ -901,7 +901,8 @@ fn read_arguments(lua: &Lua, value: &Value) -> mlua::Result<Arguments> {
     let mut named = HashMap::new();
     for pair in table.clone().pairs::<Value, Value>() {
         let (k, item) = pair?;
-        named.insert(lua_key_bytes(lua, &k)?, item);
+        let kb = crate::runtime::ext::table_key_name(lua, table, &k)?;
+        named.insert(kb, item);
     }
     if named.is_empty() {
         return Ok(Arguments::Array(Vec::new()));
@@ -933,17 +934,40 @@ impl Arguments {
     }
 }
 
+/// A parameter as text where the format takes any value (`{1:translate}`,
+/// and `{1}` for what is not a number, string, bool or nil): numbers as
+/// `%.20g`, a table `{}`, an Instance its type, an EnumItem its name, any
+/// other value its tostring (REE tools/parity/expected/
+/// localization_templates.txt "small=\"0.30000000000000004441\" … nan=\"NAN\"
+/// … inst=\"Instance\" | vec=\"1, 2, 3\" … enum=\"Plastic\" … table=\"{}\"").
 fn cast_param_text(lua: &Lua, v: &Value) -> Result<Bytes, String> {
     match v {
         Value::String(s) => Ok(s.as_bytes().to_vec()),
         Value::Integer(n) => Ok(n.to_string().into_bytes()),
-        Value::Number(n) => Ok(crate::ltypes::fmt_g(*n, 14).into_bytes()),
+        Value::Number(n) if n.is_nan() => Ok(b"NAN".to_vec()),
+        Value::Number(n) if n.is_infinite() => Ok(if *n < 0.0 { b"-INF".to_vec() } else { b"INF".to_vec() }),
+        Value::Number(n) => Ok(crate::ltypes::fmt_g(*n, 20).into_bytes()),
         Value::Boolean(b) => Ok(if *b { b"true".to_vec() } else { b"false".to_vec() }),
         Value::Nil => Ok(b"nil".to_vec()),
-        other => match lua.coerce_string(other.clone()) {
-            Ok(Some(s)) => Ok(s.as_bytes().to_vec()),
-            _ => Ok(crate::cmeta::lua_typeof(lua, other).into_bytes()),
-        },
+        Value::Table(_) => Ok(b"{}".to_vec()),
+        other => {
+            let ty = crate::cmeta::lua_typeof(lua, other);
+            if ty == "Instance" {
+                return Ok(ty.into_bytes());
+            }
+            let shown = if ty == "EnumItem" {
+                match other {
+                    Value::UserData(u) => mlua::ObjectLike::get::<Value>(u, "Name").ok(),
+                    _ => None,
+                }
+            } else {
+                lua.globals().get::<mlua::Function>("tostring").and_then(|f| f.call::<Value>(other.clone())).ok()
+            };
+            Ok(match shown {
+                Some(Value::String(s)) => s.as_bytes().to_vec(),
+                _ => ty.into_bytes(),
+            })
+        }
     }
 }
 
@@ -1200,7 +1224,8 @@ fn entries_from_lua(lua: &Lua, v: &Value) -> mlua::Result<Entries> {
         let mut pairs = Vec::new();
         for pair in values.pairs::<Value, Value>() {
             let (k, val) = pair?;
-            pairs.push((lua_key_bytes(lua, &k)?, val));
+            let kb = crate::runtime::ext::table_key_name(lua, &values, &k)?;
+            pairs.push((kb, val));
         }
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, val) in pairs {
@@ -1912,7 +1937,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
     if class == "LocalizationTable" && key == "Root" {
         let v = match value {
             Value::Nil => Ref::none(),
-            v => opt_inst(v).ok_or_else(|| rt_err("Unable to assign property Root. Object expected"))?,
+            v => opt_inst(v).ok_or_else(|| {
+                rt_err(format!("Unable to assign property Root. Instance expected, got {}", crate::cmeta::type_name(v)))
+            })?,
         };
         store_prop(lua, r, "Root", Variant::Ref(v))?;
         return Ok(true);

@@ -1508,25 +1508,25 @@ pub fn insert_character_scripts(
     if lua_character_controller_on(doc) && insert_ability_manager_actor(doc, character) {
         added.push("AbilityManagerActor");
     }
-    let Some(root_dir) = studio_dir() else {
-        return added;
-    };
-    let avatar = root_dir.join("content/avatar/scripts");
-    if child_named(doc, character, "Health").is_none()
-        && insert_model(
-            doc,
-            &avatar.join("humanoidHealthRegenScript.rbxmx"),
-            "Health",
-            character,
-        )
-        .is_some()
-    {
-        added.push("Health");
+    let root_dir = studio_dir();
+    if let Some(root) = &root_dir {
+        let avatar = root.join("content/avatar/scripts");
+        if child_named(doc, character, "Health").is_none()
+            && insert_model(
+                doc,
+                &avatar.join("humanoidHealthRegenScript.rbxmx"),
+                "Health",
+                character,
+            )
+            .is_some()
+        {
+            added.push("Health");
+        }
     }
     let animate = if crate::authority::mode(doc) == crate::authority::Mode::Server {
-        insert_server_authority_animate(doc, &root_dir, character, rig)
+        root_dir.is_some_and(|root| insert_server_authority_animate(doc, &root, character, rig))
     } else {
-        insert_animate(doc, character, rig)
+        insert_classic_animate(doc, character, rig, root_dir.as_deref())
     };
     if animate {
         added.push("Animate");
@@ -1554,9 +1554,9 @@ fn insert_server_authority_animate(doc: &mut Document, root_dir: &Path, characte
         read(&dir.join("RunAnimate.Client.lua")),
     ) else {
         // (An install without it: the classic Animate.)
-        return insert_animate(doc, character, rig);
+        return insert_classic_animate(doc, character, rig, Some(root_dir));
     };
-    if !insert_animate(doc, character, rig) {
+    if !insert_classic_animate(doc, character, rig, Some(root_dir)) {
         return false;
     }
     let Some(animate) = child_named(doc, character, "Animate") else { return false };
@@ -1588,15 +1588,86 @@ fn insert_server_authority_animate(doc: &mut Document, root_dir: &Path, characte
 /// (Studio's CreateHumanoidModelFromDescription models carry it, without
 /// Health). True when it was added.
 pub fn insert_animate(doc: &mut Document, character: Ref, rig: RigType) -> bool {
-    let Some(root_dir) = studio_dir() else {
+    insert_classic_animate(doc, character, rig, studio_dir().as_deref())
+}
+
+fn insert_classic_animate(doc: &mut Document, character: Ref, rig: RigType, root: Option<&Path>) -> bool {
+    if child_named(doc, character, "Animate").is_some() {
         return false;
-    };
+    }
     let animate = match rig {
         RigType::R15 => "humanoidAnimateR15_DEPRECATED_20260813.rbxm",
         RigType::R6 => "humanoidAnimatePlayEmote.rbxm",
     };
-    child_named(doc, character, "Animate").is_none()
-        && insert_model(doc, &root_dir.join("content/avatar/scripts").join(animate), "Animate", character).is_some()
+    if let Some(root) = root {
+        let path = root.join("content/avatar/scripts").join(animate);
+        if insert_model(doc, &path, "Animate", character).is_some() {
+            return true;
+        }
+    }
+    let r = doc.dom.insert(character, built_in_animate(rig));
+    doc.mark_tree(r);
+    true
+}
+
+/// Even unparented description models have an editable Animate tree before
+/// their first frame. Order, weights and public animation ids: Studio 0.747
+/// server and client captures (roblox-engine-emulator, description_rigs).
+pub fn built_in_animate(rig: RigType) -> InstanceBuilder {
+    fn clip(name: &str, id: u64) -> InstanceBuilder {
+        let uri = rbx_dom_weak::types::ContentId::from(format!("http://www.roblox.com/asset/?id={id}"));
+        InstanceBuilder::new("Animation").with_name(name).with_property("AnimationId", uri)
+    }
+    fn slot(name: &str, anim: &str, id: u64) -> InstanceBuilder {
+        InstanceBuilder::new("StringValue").with_name(name).with_child(clip(anim, id))
+    }
+    fn weighted(name: &str, clips: &[(u64, f64)]) -> InstanceBuilder {
+        let mut group = InstanceBuilder::new("StringValue").with_name(name);
+        for (index, &(id, weight)) in clips.iter().enumerate() {
+            let value = InstanceBuilder::new("NumberValue").with_name("Weight").with_property("Value", weight);
+            group = group.with_child(clip(&format!("Animation{}", index + 1), id).with_child(value));
+        }
+        group
+    }
+    let play = InstanceBuilder::new("BindableFunction").with_name("PlayEmote");
+    let damp = InstanceBuilder::new("NumberValue").with_name("ScaleDampeningPercent").with_property("Value", 1.0f64);
+    let animate = script("LocalScript", "Animate", include_str!("default_animate.luau").to_string());
+    match rig {
+        RigType::R6 => animate
+            .with_child(weighted("idle", &[(180435571, 9.0), (180435792, 1.0)]))
+            .with_child(slot("walk", "WalkAnim", 180426354))
+            .with_child(slot("run", "RunAnim", 180426354))
+            .with_child(slot("jump", "JumpAnim", 125750702))
+            .with_child(slot("climb", "ClimbAnim", 180436334))
+            .with_child(slot("toolnone", "ToolNoneAnim", 182393478))
+            .with_child(slot("fall", "FallAnim", 180436148))
+            .with_child(slot("sit", "SitAnim", 178130996))
+            .with_child(play)
+            .with_child(damp),
+        RigType::R15 => animate
+            .with_child(slot("cheer", "CheerAnim", 507770677))
+            .with_child(slot("climb", "ClimbAnim", 507765644))
+            .with_child(weighted("dance", &[(507771019, 10.0), (507771955, 10.0), (507772104, 10.0)]))
+            .with_child(weighted("dance2", &[(507776043, 10.0), (507776720, 10.0), (507776879, 10.0)]))
+            .with_child(weighted("dance3", &[(507777268, 10.0), (507777451, 10.0), (507777623, 10.0)]))
+            .with_child(slot("fall", "FallAnim", 507767968))
+            .with_child(weighted("idle", &[(507766388, 9.0), (507766666, 1.0)]))
+            .with_child(slot("jump", "JumpAnim", 507765000))
+            .with_child(slot("laugh", "LaughAnim", 507770818))
+            .with_child(slot("point", "PointAnim", 507770453))
+            .with_child(slot("sit", "SitAnim", 2506281703))
+            .with_child(slot("toollunge", "ToolLungeAnim", 522638767))
+            .with_child(slot("toolnone", "ToolNoneAnim", 507768375))
+            .with_child(slot("toolslash", "ToolSlashAnim", 522635514))
+            .with_child(slot("wave", "WaveAnim", 507770239))
+            .with_child(damp)
+            .with_child(slot("run", "RunAnim", 913376220))
+            .with_child(slot("swim", "Swim", 913384386))
+            .with_child(slot("swimidle", "SwimIdle", 913389285))
+            .with_child(slot("walk", "WalkAnim", 913402848))
+            .with_child(play)
+            .with_child(slot("mood", "Animation1", 14366558676)),
+    }
 }
 
 #[cfg(test)]
@@ -2061,6 +2132,27 @@ mod tests {
         let (d, ch) = animate(false);
         let a = child_named(&d, ch, "Animate").unwrap();
         assert_eq!(d.class_of(a).unwrap().as_str(), "LocalScript");
+    }
+
+    #[test]
+    fn offline_animate_keeps_custom_scripts_and_separate_rig_slots() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let custom = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let own = d.dom.insert(custom, script("LocalScript", "Animate", "print('custom')".into()));
+        assert!(!insert_classic_animate(&mut d, custom, RigType::R15, None));
+        assert_eq!(d.dom.get_by_ref(custom).unwrap().children(), &[own]);
+        for (rig, walk, swim) in [(RigType::R6, 180426354, false), (RigType::R15, 913402848, true)] {
+            let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+            assert!(insert_classic_animate(&mut d, model, rig, None));
+            let animate = child_named(&d, model, "Animate").unwrap();
+            let walk_slot = child_named(&d, animate, "walk").unwrap();
+            let anim = child_named(&d, walk_slot, "WalkAnim").unwrap();
+            assert_eq!(d.prop(anim, "AnimationId"), Some(Variant::ContentId(
+                rbx_dom_weak::types::ContentId::from(format!("http://www.roblox.com/asset/?id={walk}"))
+            )));
+            assert_eq!(child_named(&d, animate, "swim").is_some(), swim);
+        }
     }
 
     #[test]

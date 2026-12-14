@@ -271,6 +271,7 @@ impl Peer {
             |id| s.map.parked_generation(id),
         );
         proxy.authored_poses.clear();
+        wire::insert_events(&mut changes, std::mem::take(&mut proxy.sound_events));
         let departures = s.map.take_departures();
         if self.joined {
             changes.extend(departures.into_iter().map(wire::Change::Departure));
@@ -449,6 +450,7 @@ impl Peer {
                             CallKind::Tool(on) if class == "Tool" => {
                                 RemoteKind::ToolEvent(if on { "Activated" } else { "Deactivated" })
                             }
+                            CallKind::Grip if class == "Tool" => RemoteKind::ToolGrip,
                             // An instance may have left the interest set in flight.
                             _ => continue,
                         };
@@ -530,11 +532,12 @@ impl Guest {
         map.joined = true;
         rustudio_engine::runtime::domains::services::populate_starting_tree(&mut client, Side::Client);
         let core = init_client_core_scripts(&mut client);
+        // (Fixed until the first character: mech::CAMERA_TYPE_FIXED)
         if let Some(cam) = Game::doc_camera(&client) {
             client.set_prop_live(
                 cam,
                 ustr("CameraType"),
-                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_CUSTOM)),
+                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_FIXED)),
             );
         }
         let mut side = new_side(RunMode::Play, Side::Client, true, SignalMode::of(&client))?;
@@ -629,6 +632,7 @@ impl Guest {
             }
             if !delta.ops.is_empty() {
                 replicate::apply(mirror.unwrap(), rt, map, delta.ops);
+                rt.settle_tool_arrivals();
             }
             for event in delta.departures {
                 map.guest_departure(rt, mirror.unwrap(), event);
@@ -651,14 +655,23 @@ impl Guest {
             });
             if let Some((cam, hum)) = subject {
                 if self.camera_subject != Some(hum) {
-                    if self.camera_subject.is_none() {
+                    // (the first character's Humanoid, then a new one for
+                    // Attach, Track, Follow and Custom only, as play.rs's
+                    // in-process client: REE loopback camera_respawn)
+                    let first = self.camera_subject.is_none();
+                    let follows = rt.world_mut().is_some_and(|w| {
+                        matches!(rustudio_render::scene::enum_u32(w.d().prop(cam, "CameraType")), Some(1 | 3 | 4 | 5))
+                    });
+                    if first || follows {
+                        rt.set(cam, "CameraSubject", rt.inst(hum));
+                    }
+                    if first {
                         rt.apply_prop(
                             cam,
                             "CameraType",
                             Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_CUSTOM)),
                         );
                     }
-                    rt.set(cam, "CameraSubject", rt.inst(hum));
                     self.camera_subject = Some(hum);
                 }
             }
@@ -968,6 +981,7 @@ mod animation_tests {
             looped: true,
             priority: 1000,
             play_gen: 7,
+            plays: 3,
         };
         let data = encode(&ToHost::Tracks(animator, vec![track.clone()])).unwrap();
         let ToHost::Tracks(target, tracks) = decode(&data).unwrap() else { panic!("wrong message") };

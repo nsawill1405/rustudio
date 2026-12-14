@@ -1324,12 +1324,27 @@ pub fn mesh_part_source(c: &Content) -> Option<mlua::Result<(String, Vec3)>> {
     if !is_editable_mesh(r) {
         return Some(Err(rt_err("CreateMeshPartAsync: the object is not an EditableMesh")));
     }
+    // (the box over every vertex, a face's or not, may span 2048 studs on
+    // an axis and no more: Studio 0.748, mesh_extents "2049x520x520 error",
+    // "2112x520x520 loose error", "2048x520x2048 ok")
+    let extent = with(|s| {
+        let m = lock(s.meshes.get(&r)?);
+        let (lo, hi) = m.verts.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), (_, v)| (lo.min(v.p), hi.max(v.p)));
+        Some(hi - lo)
+    });
+    if extent.is_some_and(|e| e.max_element() > 2048.0) {
+        return Some(Err(rt_err("Mesh extents size too large. Maximum is (2048, 2048, 2048).")));
+    }
     let (id, lo, hi) = snapshot(r)?;
     if hi.cmplt(lo).any() || lo == hi && lo == Vec3::ZERO && hi == Vec3::ZERO {
         return Some(Err(rt_err("CreateMeshPartAsync: the EditableMesh has no faces")));
     }
     register_live(r, &id, lo, hi);
-    Some(Ok((id, (hi - lo).max(Vec3::splat(0.001)))))
+    // (MeshSize spans every vertex too, as GetSize does: REE
+    // editable_mesh_quads "quad-part ok V3(2 2 2) V3(2 2 2)" for a quad
+    // under a loose vertex at (2, 2, 2))
+    let size = extent.unwrap_or(hi - lo);
+    Some(Ok((id, size.max(Vec3::splat(0.001)))))
 }
 
 /// MeshParts made from an EditableMesh (CreateMeshPartAsync): part →
@@ -2108,24 +2123,26 @@ fn mesh_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resul
     }
     let m = with(|s| s.meshes.get(&this).cloned()).ok_or_else(|| rt_err("the EditableMesh was destroyed"))?;
     let mut g = lock(&m);
-    let r = em::call(lua, &mut g, name, args)?.unwrap_or_default();
-    let mutated = mutates(name);
+    // BatchSetValues can fail after mutating a prefix. Publish those edits
+    // even when the caller catches the error and never writes another value.
+    let was_empty = g.journal.is_empty();
+    let result = em::call(lua, &mut g, name, args);
+    let mutated = mutates(name) && (result.is_ok() || name == "BatchSetValues");
     if g.live && mutated {
         // (a journal with entries is already in `changed`: every taker of
         // the journal drains `changed` first, `sync_live`)
-        let was_empty = g.journal.is_empty();
         em::note_edit(&mut g, name, args);
         if was_empty && !g.journal.is_empty() {
             drop(g);
             live(|l| l.changed.insert(this));
             note_cage_edit(this);
-            return Ok(r);
+            return result.map(Option::unwrap_or_default);
         }
     }
     drop(g);
     if mutated {
         note_cage_edit(this);
     }
-    Ok(r)
+    result.map(Option::unwrap_or_default)
 }
 

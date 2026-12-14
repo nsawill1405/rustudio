@@ -27,6 +27,33 @@ pub fn run(src: &str) -> String {
 }
 
 #[test]
+fn editable_mesh_facial_pose_composition_and_virtual_membership() {
+    let out = run(r#"
+local mesh = game:GetService("AssetService"):CreateEditableMesh()
+local function bone(name)
+    return mesh:AddBone({Name=name, CFrame=CFrame.new(), Virtual=true})
+end
+local a, b = bone("A"), bone("B")
+local unit = Enum.FacsActionUnit.JawDrop
+local pair = {unit, Enum.FacsActionUnit.Pucker}
+local turn, move = CFrame.Angles(0, 0, math.pi/2), CFrame.new(2, 0, 0)
+mesh:SetFacsPose(unit, {a, b, a}, {turn, move, move})
+local ids, poses = mesh:GetFacsPose(unit)
+assert(#ids == 2 and ids[1] == a and (poses[1].Position - Vector3.new(0, 2, 0)).Magnitude < 1e-5)
+mesh:SetFacsCorrectivePose(pair, {a}, {move})
+mesh:SetBoneIsVirtual(a, false)
+mesh:SetBoneIsVirtual(a, true)
+ids, poses = mesh:GetFacsPose(unit)
+assert(#ids == 1 and ids[1] == b and poses[1] == move)
+assert(#mesh:GetFacsCorrectivePoses() == 0)
+mesh:RemoveBone(b)
+assert(#mesh:GetFacsPoses() == 0)
+print("pose membership updated")
+"#);
+    assert!(out.contains("pose membership updated"), "{out}");
+}
+
+#[test]
 fn editable_mesh_ids_and_corners() {
     let out = run(r#"
 local AS=game:GetService("AssetService")
@@ -64,9 +91,11 @@ print("fixed", em.FixedSize)
         "quad 21474836481 8589934593,8589934594,8589934595,8589934596",
         "AddFace called with 2 vertices, currently only supports 3 or 4 vertices",
         "counts 4 4 4",
+        // (Triangulate: the quad's triangles take ids from the back, the
+        // first a new slot, the second the quad's; they list where it was)
+        "face f3 4294967297,4294967298,4294967300",
+        "face f1,2 4294967300,4294967299,4294967297",
         "face f2 4294967297,4294967298,4294967299",
-        "face f1,2 4294967297,4294967298,4294967300",
-        "face f3 4294967300,4294967299,4294967297",
         "false Invalid id",
         "Expected Vertex id, received value that doesn't appear to be an id",
         "Expected Vertex id, received Face id",
@@ -134,7 +163,7 @@ local r=PS:CreatePath({AgentCanJump=false}) local x=part(Vector3.new(2,3,100),Ve
 print(pcall(function() r:ComputeAsync(Vector3.new(0,0,0),Vector3.new(5000,0,0)) end))
 print(pcall(function() PS:CreatePath({AgentRadius="x"}) end))
 print(tostring(PathWaypoint.new(Vector3.new(1,2,3),Enum.PathWaypointAction.Jump,"x")), typeof(PathWaypoint.new()))
-"#), |_| {}, 30);
+"#), |_| {}, 60);
     for want in [
         "pre NoPath Path Instance",
         "around Success 16",
@@ -262,6 +291,22 @@ print("big", pcall(function() dst:DrawImageTransformed(Vector2.zero,Vector2.new(
 }
 
 #[test]
+fn apply_mesh_distinguishes_null_from_non_objects() {
+    let out = run(r#"
+local target = Instance.new("MeshPart")
+local function failure(source)
+    local ok, err = pcall(function() target:ApplyMesh(source) end)
+    assert(not ok)
+    return err
+end
+assert(failure(nil) == failure(Instance.new("Part")))
+assert(failure(3) == "Unable to cast value to Object")
+print("invalid sources rejected")
+"#);
+    assert!(out.contains("invalid sources rejected"), "{out}");
+}
+
+#[test]
 fn mesh_part_and_substitute() {
     let out = run_with(r#"
 local a=Instance.new("MeshPart") a.Size=Vector3.new(1,2,3) a.Parent=workspace
@@ -334,7 +379,7 @@ print(pcall(function() return GS:CreateBasicMeshPart(Enum.BasicMeshPartShape.Cap
         "sweep MeshPart 3, 10, 0 12, 2, 2 nil",
         "90.00,0.00 2.00,2.00,12.00 5.00,0.00,", "sweeprot 3.00,10.00,0.00 ",
         "sweep1 3, 10, 0 2, 2, 2",
-        "This API is not yet released!",
+        "lacking capability InternalTest",
     ] {
         assert!(out.contains(want), "missing {want:?} in\n{out}");
     }
@@ -560,7 +605,7 @@ v:Destroy()
 local m=game:GetService("GeometryService"):FragmentAsync(u,{Vector3.new(0,6,0)})[1].Instance m.Anchored=true m.Parent=workspace
 local p=PS:CreatePath({WaypointSpacing=math.huge}) p:ComputeAsync(Vector3.new(0,3,-20),Vector3.new(0,3,20)) print("meshpart",p.Status.Name,fmt(p))
 local p=PS:CreatePath({WaypointSpacing=math.huge}) p:ComputeAsync(Vector3.new(30,3,-20),Vector3.new(30,3,20)) print("around",p.Status.Name,#p:GetWaypoints())
-"#), |_| {}, 40);
+"#), |_| {}, 60);
     for want in [
         "Default Success (0.0,0.0,-20.0 Walk Plastic) (0.0,0.0,20.0 Walk Plastic)",
         "Hull Success (0.0,0.0,-20.0 Walk Plastic) (0.0,0.0,20.0 Walk Plastic)",

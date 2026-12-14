@@ -18,7 +18,7 @@ impl Editor {
     /// against `self.builtin_tools` (loading persisted Built-in Suite prefs in
     /// interactive runs).
     pub fn init_native_plugin_suite(&mut self) {
-        if self.harness.plain() && std::env::var_os("RUSTUDIO_DETERMINISTIC").is_none() {
+        if self.harness.plain() && !rustudio_core::deterministic() {
             self.plugins
                 .native_mut()
                 .attach_prefs_file(super::native::SuitePrefs::default_path());

@@ -434,14 +434,29 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 pending.extend_from_slice(i.children());
                 let db = rustudio_core::doc::db();
                 let Some(class) = db.classes.get(i.class.as_str()) else { continue };
+                // (a ContentId and the Content that mirrors it, AnimationId and
+                // AnimationContent, are one asset: the id as written, once;
+                // REE content_ids "PreloadAsync returned true 22",
+                // "preloaded  rbxassetid://4848")
+                let mut ids = Vec::new();
+                let mut uris = Vec::new();
                 for c in db.superclasses_iter(class) {
                     for key in c.properties.keys() {
                         match d.prop(r, key) {
-                            Some(Variant::ContentId(id)) => add(id.as_str().to_string()),
-                            Some(Variant::Content(content)) => { if let Some(uri) = content.as_uri() { add(uri.to_string()); } },
-                            _ => {},
+                            Some(Variant::ContentId(id)) => ids.push(id.as_str().to_string()),
+                            Some(Variant::Content(content)) => {
+                                if let Some(uri) = content.as_uri() {
+                                    uris.push(uri.to_string());
+                                }
+                            }
+                            _ => {}
                         }
                     }
+                }
+                let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+                uris.retain(|u| !ids.iter().any(|id| same(id, u)));
+                for id in ids.into_iter().chain(uris) {
+                    add(id);
                 }
             }
         }
@@ -676,6 +691,8 @@ mod tests {
 local ok,e=pcall(function()return workspace:FindFirstChild('AC_Realtime')end)
 assert(not ok and string.find(tostring(e),"The current thread cannot access 'RealtimeMedia' (lacking capability InternalTest)",1,true))
 local ok,e=pcall(function()return workspace:GetChildren()end)
+assert(not ok and string.find(tostring(e),"The current thread cannot access 'RealtimeMedia' (lacking capability InternalTest)",1,true))
+local ok,e=pcall(function()return workspace:GetDescendants()end)
 assert(not ok and string.find(tostring(e),"The current thread cannot access 'RealtimeMedia' (lacking capability InternalTest)",1,true))
 local ok,e=pcall(function()return Instance.new('RealtimeMedia')end)
 assert(not ok and string.find(tostring(e),"The current thread cannot create 'RealtimeMedia' (lacking capability InternalTest)",1,true))

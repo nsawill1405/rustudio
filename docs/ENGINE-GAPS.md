@@ -4,7 +4,7 @@ What real games touch that rustudio doesn't implement, counted by the gap
 telemetry (`RUSTUDIO_GAPS=FILE`, crates/rustudio-core/src/telemetry.rs) while playing the
 fidelity corpus: **Place A** (lobby, START GAME, 60 s of a Map 1 match with
 walking and firing), the **demo** scene and the **control** place (Play,
-walking, jumping, clicking). Every member is checked against Studio's own API
+walking, jumping, clicking). Every member is checked against Roblox's API
 dump (app/api-dump.json), so only real Roblox members are counted.
 
 Gap kinds:
@@ -464,3 +464,43 @@ not implemented.
 ### UIBlur (Studio 0.750)
 
 UIBlur and UIBlurStrength round-trip in places. File → Beta Features enables insertion and ScreenGui backdrop rendering on native wgpu. CanvasGroup and world-space UI are excluded.
+
+### Collision group notifications
+
+Studio reflection and script captures expose `PhysicsService.CollisionGroupCollidableChanged`
+even though it is absent from the public API dump. Scripts can connect, but changing
+a collision pair does not deliver a notification to game scripts.
+
+## API dump 0.750.0.7502041
+
+`app/api-dump.json` is the Roblox Client Tracker's `API-Dump.json` for
+0.750.0.7502041 (MaximumADHD/Roblox-Client-Tracker, commit 4cb17f21dbb5),
+the Studio users run; it was 0.744's with hand-added members. 970 classes,
+3909 properties, 3725 functions, 871 events, 670 enums.
+`tools/gen_stubs.py` regenerated `api_stubs.rs` (7458 members); its
+`KNOWN_DEFAULTS` keeps the defaults that differ from the typed empty value
+(the tracker's Full-API-Dump "Default"), and a `Content` stub reads
+`Content.none`. ReflectionService's hidden classes are Studio 0.750's
+measured `GetClasses()` taken against this dump.
+
+Closed with it:
+
+- **ParticleEmitter Detail & Warp** (DetailEnabled … AlphaErosion): read
+  their Studio defaults, refuse a value of another DataType, cast a bool,
+  and go with a Clone (stub writes are copied).
+- **HandleAdornment.DoubleSided**, **Humanoid.UsesAvatarCollider**, the
+  0.748 capability changes (REE `capability_0748`), the Player members the
+  runtime used to add by hand (AgeChecked, DeviceTrustLevel,
+  FrustumStreaming, HasRobloxSubscription, User).
+- **SecurityCapabilities**: Studio's names (AssetRequire is
+  LoadUnownedAsset, Avatar AvatarAppearance) and print order; Add / Remove
+  answer a new set; only SecurityCapability items are taken.
+
+What 0.750 changes against the 0.747 REE captures (not gaps: the dump is
+what users run): WrapLayer.RotateScaleDeformationMap /
+ScaleOnlyDeformationMap, HttpRbxApiService.GetDocumentationUrl, three
+AnimatedImageService functions, Workspace.ReplicateInstanceDestroySetting,
+DomainType EXPERIENCE / OAUTH and nine ModerationResultLabel items are gone;
+WrapLayer.TargetShaping is writable; HttpService.RequestAccessTokenScopesAsync
+and InstanceRegistryService.GetIdentity need PluginOrOpenCloud;
+InputActionType gains CFrame and KeyCode nine items.

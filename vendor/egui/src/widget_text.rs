@@ -476,6 +476,7 @@ impl RichText {
                 expand_bg,
                 studio_text_size: None,
                 outline: None,
+                studio_advance: None,
             },
         )
     }

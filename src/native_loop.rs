@@ -4,6 +4,7 @@
 //! while the app is hidden.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -120,10 +121,13 @@ pub fn run(
     }
     // Mailbox doesn't hold frames back to the refresh: pace them ourselves,
     // except on Wayland where egui-wgpu calls window.pre_present_notify() every
-    // frame and winit already holds RedrawRequested until the compositor's
-    // wl_surface.frame callback (the exact display refresh). A second timer on
-    // top of wl_surface.frame drifts past vblank and drops frames to half rate.
+    // frame and winit holds RedrawRequested until the compositor's
+    // wl_surface.frame callback. A plain timer on top of wl_surface.frame
+    // drifts past vblank and drops frames to half rate; with the compositor's
+    // presentation clock (present_pacing.rs) the loop instead starts one frame
+    // a refresh at a phase locked to its vblanks (`vblank_slot`).
     let wayland = is_wayland(&event_loop);
+    crate::present_pacing::install();
     let pace_refresh = !wayland
         && !cfg!(any(target_os = "ios", target_os = "android"))
         && options.wgpu_options.surface.present_mode == eframe::egui_wgpu::wgpu::PresentMode::Mailbox;
@@ -180,6 +184,9 @@ pub fn run(
         idle_since: None,
         redraw_wanted: None,
         modifiers: ModifiersState::empty(),
+        frame_start: None,
+        redraw_ms: VecDeque::with_capacity(rustudio_core::mech::PRESENT_CHAIN_SAMPLES),
+        deferred_redraw: None,
         suspended: false,
     })?;
     // create_native logs its initialization error before exiting the loop.
@@ -231,6 +238,13 @@ struct NativeLoop<'a> {
     /// True between `suspended()` and `resumed()`. On iOS, submitting Metal
     /// command buffers while backgrounded terminates the app immediately.
     suspended: bool,
+    /// When the last root redraw began, and how long the recent ones took
+    /// (UI, paint and present): Wayland's vblank-locked frame starts.
+    frame_start: Option<Instant>,
+    redraw_ms: VecDeque<f32>,
+    /// A root redraw that came before its refresh's frame start (input,
+    /// resize): drawn at that start instead.
+    deferred_redraw: Option<WindowId>,
 }
 
 /// Whether an iOS `KeyEvent` represents the virtual/hardware Return key
@@ -303,6 +317,8 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         self.refresh_mhz = None;
         self.idle_since = None;
         self.redraw_wanted = None;
+        self.frame_start = None;
+        self.deferred_redraw = None;
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             rustudio_account::quick_login::set_app_suspended(false);
@@ -329,6 +345,8 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         self.wheel_received = None;
         self.last_wheel = None;
         self.redraw_wanted = None;
+        self.frame_start = None;
+        self.deferred_redraw = None;
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             rustudio_account::quick_login::set_app_suspended(true);
@@ -440,6 +458,13 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             self.root_window = Some(id);
         }
         let root = self.root_window == Some(id);
+        // A redraw before this refresh's frame start (input, resize: paced
+        // repaints already ask for it then) waits for that start, so one
+        // frame begins each refresh.
+        if root && redraw && self.vblank_slot(event_loop).is_some_and(|slot| slot > Instant::now() + slot_early()) {
+            self.deferred_redraw = Some(id);
+            return;
+        }
         let wheel = root && matches!(event, WindowEvent::MouseWheel { .. });
         let trace_wheel = wheel && wheel_trace_enabled();
         let received = wheel.then(Instant::now);
@@ -465,7 +490,15 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             rustudio_core::profiler::frame(rustudio_core::profiler::FrameKind::Render);
         }
         let _redraw = rustudio_core::bench::scope(if redraw { "native_redraw" } else { "loop_window_event" });
+        let started = (root && redraw).then(|| {
+            crate::present_trace::redraw_begin();
+            Instant::now()
+        });
         self.eframe.window_event(event_loop, id, event);
+        if let Some(started) = started {
+            crate::present_trace::redraw_end();
+            self.redrawn(started);
+        }
         #[cfg(target_os = "android")]
         if root && redraw && self.awaiting_surface && !event_loop.exiting()
             && self.app_handle.borrow().as_ref().and_then(Weak::upgrade).is_some()
@@ -515,6 +548,9 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
                         *when = (*when).max(floor);
                     }
                 }
+                if let Some(slot) = self.vblank_slot(event_loop) {
+                    *when = (*when).max(slot);
+                }
             }
         }
         #[allow(irrefutable_let_patterns)]
@@ -559,6 +595,21 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             return;
         }
         drop(s);
+        // A root redraw deferred to its frame start: drawn once that comes.
+        if let Some(id) = self.deferred_redraw {
+            match self.vblank_slot(event_loop) {
+                Some(slot) if slot > Instant::now() + slot_early() => {
+                    event_loop.set_control_flow(with_plugin_deadline(event_loop.control_flow(), slot));
+                }
+                _ => {
+                    self.deferred_redraw = None;
+                    self.window_event(event_loop, id, WindowEvent::RedrawRequested);
+                    if event_loop.exiting() {
+                        return;
+                    }
+                }
+            }
+        }
         self.idle_since = Some(Instant::now());
         let _s = rustudio_core::bench::scope("loop_plugins_idle");
         // A redraw dispatched in this iteration has already ticked plugins.
@@ -612,6 +663,30 @@ impl NativeLoop<'_> {
     fn last_ui_frame(&self) -> Option<Instant> {
         self.app_handle.borrow().as_ref().and_then(Weak::upgrade).and_then(|app| app.borrow().last_ui_frame)
     }
+
+    /// Wayland, with the compositor's presentation clock and no frame cap
+    /// below the refresh: when the next root frame begins (maybe already
+    /// past). One begins each refresh, timed by the recent redraws so it is
+    /// ready mid-refresh (see present_pacing.rs). None elsewhere.
+    fn vblank_slot(&mut self, event_loop: &ActiveEventLoop) -> Option<Instant> {
+        if !self.wayland || self.pace_period(event_loop).is_some() {
+            return None;
+        }
+        let (vblank, period) = crate::present_pacing::vblank()?;
+        let redraw_ms = quantile(&self.redraw_ms, rustudio_core::mech::PRESENT_CHAIN_QUANTILE)?;
+        let chain = Duration::from_secs_f32((redraw_ms + rustudio_core::mech::PRESENT_GPU_MARGIN_MS) / 1000.0);
+        next_frame_start(vblank, period, chain, self.frame_start?, rustudio_core::mech::PRESENT_READY_PHASE)
+    }
+
+    /// A root redraw that began at `started` has returned.
+    fn redrawn(&mut self, started: Instant) {
+        self.frame_start = Some(started);
+        self.deferred_redraw = None;
+        if self.redraw_ms.len() >= rustudio_core::mech::PRESENT_CHAIN_SAMPLES {
+            self.redraw_ms.pop_front();
+        }
+        self.redraw_ms.push_back(started.elapsed().as_secs_f32() * 1000.0);
+    }
 }
 
 fn is_wayland(event_loop: &EventLoop<UserEvent>) -> bool {
@@ -657,6 +732,46 @@ fn next_paced_deadline(prev: Option<Instant>, now: Instant, period: Duration) ->
         Some(due) if now >= due && now.saturating_duration_since(due) < period => due + period,
         _ => now + period,
     }
+}
+
+/// The start of the frame after one that began at `last`, paced to a display
+/// whose vblanks fall on `vblank` + k × `period`: a frame taking `chain`
+/// (CPU, then GPU) starts so it is ready `ready_phase` of a refresh after a
+/// vblank, at the first such time half a refresh or more after `last` (one
+/// a refresh; a late frame starts at once). When a frame takes a refresh or
+/// longer there is no such time: the next starts a refresh after `last`
+/// (at once after a longer one), never two in one refresh.
+fn next_frame_start(vblank: Instant, period: Duration, chain: Duration, last: Instant, ready_phase: f32) -> Option<Instant> {
+    if period.is_zero() {
+        return None;
+    }
+    if chain >= period {
+        return Some(last + period);
+    }
+    let p = period.as_secs_f64();
+    let offset = (p * f64::from(ready_phase) - chain.as_secs_f64()).rem_euclid(p);
+    let since = |t: Instant| match t.checked_duration_since(vblank) {
+        Some(d) => d.as_secs_f64(),
+        None => -vblank.duration_since(t).as_secs_f64(),
+    };
+    let at = offset + ((since(last) + p / 2.0 - offset) / p).ceil() * p;
+    if at >= 0.0 {
+        Some(vblank + Duration::from_secs_f64(at))
+    } else {
+        vblank.checked_sub(Duration::from_secs_f64(-at))
+    }
+}
+
+/// How early a paced redraw may run before its frame start.
+fn slot_early() -> Duration {
+    Duration::from_secs_f32(rustudio_core::mech::PRESENT_SLOT_EARLY_MS / 1000.0)
+}
+
+fn quantile(samples: &VecDeque<f32>, q: f32) -> Option<f32> {
+    let mut sorted: Vec<f32> = samples.iter().copied().collect();
+    sorted.sort_by(f32::total_cmp);
+    let last = sorted.len().checked_sub(1)?;
+    Some(sorted[((last as f32 * q).round() as usize).min(last)])
 }
 
 fn wheel_trace_enabled() -> bool {
@@ -820,6 +935,29 @@ mod tests {
             with_plugin_deadline(ControlFlow::Poll, deadline),
             ControlFlow::Poll
         );
+    }
+
+    #[test]
+    fn paced_frames_start_once_a_refresh_ready_mid_refresh() {
+        let ms = |m: f64| Duration::from_secs_f64(m / 1000.0);
+        let vblank = Instant::now() + Duration::from_secs(1);
+        let next = |last| next_frame_start(vblank, ms(6.0), ms(5.0), last, 0.5).unwrap();
+        let at = |last, want: Instant| {
+            let got: Instant = next(last);
+            assert!(got.max(want) - got.min(want) < Duration::from_micros(1), "{:?} != {:?}", got - vblank, want - vblank);
+        };
+        // A 5 ms frame ready 3 ms into a refresh starts 4 ms after a vblank,
+        // one a refresh.
+        at(vblank + ms(4.0), vblank + ms(10.0));
+        at(vblank + ms(10.0), vblank + ms(16.0));
+        // The vblank reported can be after the last start.
+        at(vblank - ms(2.0), vblank + ms(4.0));
+        // An early redraw (input) moves the next start to the refresh after.
+        at(vblank + ms(8.0), vblank + ms(16.0));
+        // A late one doesn't begin a second frame in its refresh.
+        at(vblank + ms(5.0), vblank + ms(10.0));
+        // A frame of a refresh or more: the next a refresh after it at the earliest.
+        assert_eq!(next_frame_start(vblank, ms(6.0), ms(6.0), vblank, 0.5), Some(vblank + ms(6.0)));
     }
 
     #[test]

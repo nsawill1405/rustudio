@@ -10,6 +10,9 @@ use rbx_dom_weak::types::Tags;
 
 use super::*;
 
+#[path = "runtime_json.rs"]
+mod json;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoundCmd {
     Play,
@@ -31,8 +34,10 @@ pub struct Requests {
     pub move_to: Vec<(Ref, Vec3)>,
     /// Humanoid.Jump = true / ChangeState(Jumping).
     pub jumps: Vec<Ref>,
-    /// Humanoid:EquipTool / UnequipTools: (humanoid, tool or None).
-    pub equip: Vec<(Ref, Option<Ref>)>,
+    /// Humanoid:EquipTool / UnequipTools: (humanoid, tool or None, whether
+    /// a script's Parent write made it: one by Parent puts the tool in beside
+    /// any other, REE services/tools.rs "Several").
+    pub equip: Vec<(Ref, Option<Ref>, bool)>,
     /// Explosions parented into Workspace.
     pub explosions: Vec<Ref>,
     /// Humanoid:ChangeState other than Jumping: (humanoid, state name).
@@ -264,7 +269,6 @@ pub fn deprecated_name(key: &str) -> Option<&'static str> {
         "remove" => "remove",
         "isA" => "isA",
         "isDescendantOf" => "isDescendantOf",
-        "getFullName" => "getFullName",
         "clearAllChildren" => "clearAllChildren",
         "getPlayers" => "getPlayers",
         "playerFromCharacter" => "playerFromCharacter",
@@ -1405,14 +1409,29 @@ fn params_fields(lua: &Lua, v: &Value) -> Option<Table> {
         .find_map(|k| all.raw_get::<Table>(k).ok()?.raw_get::<Option<Table>>(v.clone()).ok().flatten())
 }
 
+/// The type a RaycastParams / OverlapParams cast failure names: the other
+/// params kind by its own name (Studio: "Unable to cast OverlapParams to
+/// RaycastParams", REE query_args), anything else as usual.
+fn params_cast_type(lua: &Lua, v: &Value) -> String {
+    for kind in ["RaycastParams", "OverlapParams"] {
+        if is_params_proxy(lua, v, kind) {
+            return kind.to_string();
+        }
+    }
+    if opt_ud::<crate::ltypes::LRaycastParams>(v).is_some() {
+        return "RaycastParams".into();
+    }
+    if opt_ud::<crate::ltypes::LOverlapParams>(v).is_some() {
+        return "OverlapParams".into();
+    }
+    roblox_cast_type(v)
+}
+
 fn cast_opt_raycast_params(lua: &Lua, v: &Value) -> mlua::Result<Option<Value>> {
     match v {
         Value::Nil => Ok(None),
         _ if opt_ud::<crate::ltypes::LRaycastParams>(v).is_some() || is_params_proxy(lua, v, "RaycastParams") => Ok(Some(v.clone())),
-        other => Err(rt_err(format!(
-            "Unable to cast {} to RaycastParams",
-            roblox_cast_type(other)
-        ))),
+        other => Err(rt_err(format!("Unable to cast {} to RaycastParams", params_cast_type(lua, other)))),
     }
 }
 
@@ -1420,10 +1439,7 @@ fn cast_opt_overlap_params(lua: &Lua, v: &Value) -> mlua::Result<Option<Value>> 
     match v {
         Value::Nil => Ok(None),
         _ if opt_ud::<crate::ltypes::LOverlapParams>(v).is_some() || is_params_proxy(lua, v, "OverlapParams") => Ok(Some(v.clone())),
-        other => Err(rt_err(format!(
-            "Unable to cast {} to OverlapParams",
-            roblox_cast_type(other)
-        ))),
+        other => Err(rt_err(format!("Unable to cast {} to OverlapParams", params_cast_type(lua, other)))),
     }
 }
 
@@ -1442,10 +1458,8 @@ fn cast_instance_list(v: &Value, arg_present: bool) -> mlua::Result<Vec<Ref>> {
         return Err(rt_err("Argument 2 missing or nil"));
     }
     let Value::Table(t) = v else {
-        return Err(rt_err(format!(
-            "Expected table argument, got {}",
-            crate::cmeta::type_name(v)
-        )));
+        // (Lua's own type name: an Instance is "userdata", REE query_args.)
+        return Err(rt_err(format!("Expected table argument, got {}", super::stubs::lua_basic_type(v))));
     };
     let mut out = Vec::new();
     for pair in t.pairs::<Value, Value>() {
@@ -2606,7 +2620,9 @@ pub(crate) fn camera_cutoff_ray(
         if t < 0.0 || t > len || best.is_some_and(|bt| t >= bt) {
             return;
         }
-        if is_ignored(r) {
+        // (one that came back this frame waits for the spatial index again:
+        // REE camera_cutoff "back true 0.000", "back, a frame later 21.000")
+        if is_ignored(r) || crate::spatial_grid::is_waiting(lua, d, ws, r) {
             return;
         }
         best = Some(t);
@@ -2627,6 +2643,64 @@ pub(crate) fn camera_cutoff_ray(
         test_part(r);
     }
     Ok(best.map(|t| origin + dir * (t / len)))
+}
+
+/// The current camera's centre ray: its position and LookVector.
+fn camera_centre_ray(lua: &Lua) -> Option<(Vec3, Vec3)> {
+    let w = world(lua).ok()?;
+    let d = w.d();
+    let cam = match d.prop(d.workspace()?, "CurrentCamera") {
+        Some(Variant::Ref(c)) if c.is_some() => c,
+        _ => return None,
+    };
+    let xf = rustudio_render::scene::xform_of(d, cam)?;
+    Some((xf.pos, -xf.rot.z_axis))
+}
+
+/// The Mouse's hit on a client with no window: the nearest part the
+/// Workspace's spatial index has filed, at its position now, outside
+/// `target_filter` and with CanQuery on. A part that came in this frame is
+/// not hit until a query or the frame's step takes it in, and reading the
+/// mouse takes nothing in (REE mouse_index: "target across, new false",
+/// "after a Raycast true", "moved and turned true", "back false").
+fn mouse_index_cast(lua: &Lua, origin: Vec3, dir: Vec3, target_filter: Option<Ref>) -> mlua::Result<Option<(Ref, Vec3)>> {
+    let len = dir.length();
+    if !(origin.is_finite() && len.is_finite() && len > 1e-6) {
+        return Ok(None);
+    }
+    let ray = rustudio_core::math::Ray { origin, dir: dir / len };
+    let w = world(lua)?;
+    let d = w.d();
+    let Some(ws) = d.workspace() else { return Ok(None) };
+    let filtered = |mut cur: Ref| {
+        let Some(tf) = target_filter else { return false };
+        while cur.is_some() {
+            if cur == tf {
+                return true;
+            }
+            cur = d.dom.get_by_ref(cur).map_or(Ref::none(), |i| i.parent());
+        }
+        false
+    };
+    let mut best: Option<(f32, Ref)> = None;
+    crate::spatial_grid::for_filed_parts(lua, d, ws, |r| {
+        if matches!(d.prop(r, "CanQuery"), Some(Variant::Bool(false))) || filtered(r) {
+            return;
+        }
+        let Some(class) = d.class_of(r) else { return };
+        let Some(xf) = rustudio_render::scene::xform_of(d, r) else { return };
+        let size = rustudio_render::scene::vec3_of(d.prop(r, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
+        let kind = rustudio_physics::query_shapes::kind_of(d, r, &class);
+        let t = if kind == rustudio_physics::query_shapes::BOX {
+            ray.enter_obb(&xf, size)
+        } else {
+            rustudio_physics::query_shapes::ray_part(&xf, size, kind, ray.origin, ray.dir).map(|(t, _)| t)
+        };
+        if let Some(t) = t.filter(|&t| t >= 0.0 && t <= len && best.is_none_or(|(bt, _)| t < bt)) {
+            best = Some((t, r));
+        }
+    });
+    Ok(best.map(|(t, r)| (r, origin + ray.dir * t)))
 }
 
 fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
@@ -3167,6 +3241,14 @@ fn params_filter_from_table(data: &Table) -> (Filter, Option<String>) {
     )
 }
 
+/// What a query without params filters by: default params, whose
+/// CollisionGroup is "Default" (REE query_collision_groups: a Shapecast,
+/// GetPartsInPart and FindPartOnRay without params miss a part in a group
+/// Default does not collide with, whatever the caster's own group).
+fn default_params_filter(lua: &Lua) -> Filter {
+    params_filter_groups(lua, &Value::Nil)
+}
+
 /// A query's filter with its RaycastParams / OverlapParams CollisionGroup
 /// applied (groups set not to collide with it are skipped).
 fn params_filter_groups(lua: &Lua, v: &Value) -> Filter {
@@ -3451,13 +3533,18 @@ fn cast_swept_once(
         return Ok(None);
     }
     let swept = grow != Vec3::ZERO;
-    let len = dir.length();
-    if !len.is_finite() || len < 1e-6 {
+    let raw_len = dir.length();
+    if !raw_len.is_finite() || raw_len < 1e-6 {
         return Ok(None);
     }
+    let len = if !swept && raw_len > crate::spatial_grid::RAY_CUT {
+        crate::spatial_grid::RAY_CUT - 0.002
+    } else {
+        raw_len
+    };
     let ray = rustudio_core::math::Ray {
         origin,
-        dir: dir / len,
+        dir: dir / raw_len,
     };
     // (distance, part, the hit's world normal when not a box face, the
     // touching point when not on the ray)
@@ -3527,14 +3614,13 @@ fn cast_swept_once(
                         return;
                     }
                     let start = rustudio_core::math::Xform { pos: ray.origin, rot };
-                    let abs_size = size.abs();
                     let Some((t, mut at, n)) = rustudio_physics::query_shapes::sweep_part(
-                        &start, abs_size, kind, ray.dir, len, &p.xf, p.size, p.shape,
+                        &start, size, kind, ray.dir, len, &p.xf, p.size, p.shape,
                     ) else {
                         return;
                     };
                     if kind == rustudio_physics::query_shapes::BOX
-                        && p.shape == rustudio_physics::query_shapes::BOX
+                        && matches!(p.shape, rustudio_physics::query_shapes::BOX | rustudio_physics::query_shapes::TRUSS)
                         && !p.mesh
                     {
                         let a = CastBox {
@@ -3630,8 +3716,18 @@ fn cast_swept_once(
             }
             t
         };
-        if t < 0.0 || t >= len || best.is_some_and(|(bt, ..)| t >= bt) {
+        if t < 0.0 || t >= len {
             return;
+        }
+        if let Some((bt, bp, ..)) = *best {
+            // An exact tie: a ray takes the part filed at the lower grid
+            // level (a client's ray walks the levels from the bottom up); a
+            // shape's cast the first its walk meets (REE grid_order "ties, A
+            // level 1 (top level with B), B level 0: ray B sphere A").
+            let level = |r: Ref| crate::spatial_grid::filed_level(lua, d, root, r).unwrap_or(u8::MAX);
+            if t > bt || (t == bt && (swept || level(p.r) >= level(bp.r))) {
+                return;
+            }
         }
         if !filtered(p.r) {
             *best = Some((t, *p, normal, touch));
@@ -3700,40 +3796,28 @@ fn cast_swept_once(
         };
 
         if !direct_done {
-            let mut refs = lua
-                .app_data_mut::<QueryCache>()
-                .map(|mut c| std::mem::take(&mut c.scratch_refs))
-                .unwrap_or_default();
+            let mut cand_refs: Vec<Ref> = Vec::new();
             let step = mech::QUERY_GRID_CELL * 4.0;
             let mut t0 = 0.0f32;
             let mut scanned_all = false;
-            let mut big_done = false;
-            let ray_lo = origin.min(origin + dir) - grow;
-            let ray_hi = origin.max(origin + dir) + grow;
             if let Some(c) = lua.app_data_ref::<QueryCache>() {
                 while t0 < len && !scanned_all {
                     let t1 = (t0 + step).min(len);
                     let (a, b) = (ray.at(t0), ray.at(t1));
-                    refs.clear();
-                    let gridded = c.grid.in_box_into(a.min(b) - grow, a.max(b) + grow, &mut refs);
+                    cand_refs.clear();
+                    let gridded = crate::spatial_grid::walk_box_parts(
+                        lua,
+                        d,
+                        root,
+                        a.min(b) - grow,
+                        a.max(b) + grow,
+                        true,
+                        &mut cand_refs,
+                    );
                     if gridded {
-                        // Parts too big for the grid: once per ray, AABB-culled against the ray box.
-                        if !big_done {
-                            big_done = true;
-                            refs.extend(c.grid.big.iter().filter_map(|(r, (plo, phi))| {
-                                let overlap = !(plo.is_finite() && phi.is_finite())
-                                    || (plo.x <= ray_hi.x
-                                        && phi.x >= ray_lo.x
-                                        && plo.y <= ray_hi.y
-                                        && phi.y >= ray_lo.y
-                                        && plo.z <= ray_hi.z
-                                        && phi.z >= ray_lo.z);
-                                overlap.then_some((*r, u32::MAX))
-                            }));
-                        }
-                        for &(r, hint) in &refs {
-                            if let Some(p) = c.part(r, hint) {
-                                test(p, d, &mut best);
+                        for &r in &cand_refs {
+                            if let Some(&idx) = c.index.get(&r) {
+                                test(&c.parts[idx], d, &mut best);
                             }
                         }
                     } else {
@@ -3747,10 +3831,6 @@ fn cast_swept_once(
                     }
                     t0 = t1;
                 }
-            }
-            if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-                refs.clear();
-                c.scratch_refs = refs;
             }
         }
     }
@@ -4250,20 +4330,56 @@ fn overlap_once(
         return Ok(Vec::new());
     }
     let tol = filter.tolerance.max(0.0);
-    let (lo, hi) = shape.broadphase_aabb(tol);
+    let (raw_lo, raw_hi) = shape.broadphase_aabb(tol);
+    let center = match shape {
+        OverlapShape::Aabb(a, b) => (a + b) * 0.5,
+        OverlapShape::Obb(cf, _) => cf.pos,
+        OverlapShape::Sphere(c, _) => c,
+    };
+    let half_ext = ((raw_hi - raw_lo) * 0.5).abs();
+    let (lo, hi, was_clamped) = if raw_lo.is_finite() && raw_hi.is_finite() {
+        crate::spatial_grid::clamp_query_box(center, half_ext)
+    } else if center.is_finite() {
+        crate::spatial_grid::clamp_query_box(center, Vec3::splat(f32::INFINITY))
+    } else {
+        (raw_lo, raw_hi, false)
+    };
     let is_workspace = world(lua)?.d().workspace() == Some(root);
     if !is_workspace {
         let w = world(lua)?;
         let d = w.d();
+        let mut cand_refs: Vec<Ref> = Vec::new();
         let mut out = Vec::new();
-        for p in world_model_parts(d, root) {
-            if !filter.can_hit_part(&p) {
-                continue;
+        if crate::spatial_grid::walk_box_parts(lua, d, root, lo, hi, false, &mut cand_refs) {
+            for r in cand_refs {
+                let Some(cls) = d.class_of(r) else { continue };
+                let Some(p) = world_root_part(d, r, cls.as_str()) else { continue };
+                if !filter.can_hit_part(&p) {
+                    continue;
+                }
+                if was_clamped {
+                    let (plo, phi) = part_aabb(&p);
+                    if plo.x > hi.x || phi.x < lo.x || plo.y > hi.y || phi.y < lo.y || plo.z > hi.z || phi.z < lo.z {
+                        continue;
+                    }
+                }
+                if shape.hits_part(&p, tol) && filter.passes(d, p.r) {
+                    out.push(p.r);
+                    if out.len() >= max {
+                        break;
+                    }
+                }
             }
-            if shape.hits_part(&p, tol) && filter.passes(d, p.r) {
-                out.push(p.r);
-                if out.len() >= max {
-                    break;
+        } else {
+            for p in world_model_parts(d, root) {
+                if !filter.can_hit_part(&p) {
+                    continue;
+                }
+                if shape.hits_part(&p, tol) && filter.passes(d, p.r) {
+                    out.push(p.r);
+                    if out.len() >= max {
+                        break;
+                    }
                 }
             }
         }
@@ -4276,32 +4392,13 @@ fn overlap_once(
     {
         let w = world(lua)?;
         let d = w.d();
-        if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-            let mut refs = std::mem::take(&mut c.scratch_refs);
-            refs.clear();
-            if c.grid.in_box_into(lo, hi, &mut refs) {
-                gridded = true;
-                for (r, (plo, phi)) in &c.grid.big {
-                    if !(plo.is_finite() && phi.is_finite())
-                        || (plo.x <= hi.x
-                            && phi.x >= lo.x
-                            && plo.y <= hi.y
-                            && phi.y >= lo.y
-                            && plo.z <= hi.z
-                            && phi.z >= lo.z)
-                    {
-                        refs.push((*r, u32::MAX));
-                    }
-                }
+        let mut cand_refs: Vec<Ref> = Vec::new();
+        if crate::spatial_grid::walk_box_parts(lua, d, root, lo, hi, false, &mut cand_refs) {
+            gridded = true;
+            if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
                 let stamp = c.next_seen_stamp();
-                for &(r, hint) in &refs {
-                    let idx = match c.parts.get(hint as usize) {
-                        Some(p) if p.r == r => hint as usize,
-                        _ => match c.index.get(&r) {
-                            Some(&i) => i,
-                            None => continue,
-                        },
-                    };
+                for r in cand_refs {
+                    let Some(&idx) = c.index.get(&r) else { continue };
                     if c.seen_at[idx] == stamp {
                         continue;
                     }
@@ -4309,6 +4406,12 @@ fn overlap_once(
                     let p = &c.parts[idx];
                     if !filter.can_hit_part(p) {
                         continue;
+                    }
+                    if was_clamped {
+                        let (plo, phi) = part_aabb(p);
+                        if plo.x > hi.x || phi.x < lo.x || plo.y > hi.y || phi.y < lo.y || plo.z > hi.z || phi.z < lo.z {
+                            continue;
+                        }
                     }
                     if shape.hits_part(p, tol) && filter.passes(d, p.r) {
                         out.push(p.r);
@@ -4318,8 +4421,6 @@ fn overlap_once(
                     }
                 }
             }
-            refs.clear();
-            c.scratch_refs = refs;
         }
     }
     if !gridded {
@@ -5045,20 +5146,20 @@ fn region_box(v: &Value) -> Option<(Vec3, Vec3)> {
 // -------------------------------------------------------------------- tags
 
 fn tags_of(lua: &Lua, r: Ref) -> mlua::Result<Vec<String>> {
-    Ok(
-        match world(lua)?
-            .d()
-            .dom
-            .get_by_ref(r)
-            .and_then(|i| i.properties.get(&ustr("Tags")).cloned())
-        {
-            Some(Variant::Tags(t)) => t.iter().map(|s| s.to_string()).collect(),
-            Some(Variant::BinaryString(b)) => Tags::decode(b.as_ref())
-                .map(|t| t.iter().map(|s| s.to_string()).collect())
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        },
-    )
+    let mut out: Vec<String> = match world(lua)?
+        .d()
+        .dom
+        .get_by_ref(r)
+        .and_then(|i| i.properties.get(&ustr("Tags")).cloned())
+    {
+        Some(Variant::Tags(t)) => t.iter().map(|s| s.to_string()).collect(),
+        Some(Variant::BinaryString(b)) => Tags::decode(b.as_ref())
+            .map(|t| t.iter().map(|s| s.to_string()).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    out.sort();
+    Ok(out)
 }
 
 fn set_tags(lua: &Lua, r: Ref, tags: Vec<String>) -> mlua::Result<()> {
@@ -5112,6 +5213,7 @@ pub(crate) fn add_tag(lua: &Lua, r: Ref, tag: &str) -> mlua::Result<()> {
         let v = inst_value(lua, r)?;
         world(lua)?.fire(cs, &format!("TagAdded:{tag}"), vec![v]);
     }
+    domains::services::note_collection_event(lua, "tag", r, None);
     Ok(())
 }
 
@@ -5129,6 +5231,7 @@ pub(crate) fn remove_tag(lua: &Lua, r: Ref, tag: &str) -> mlua::Result<()> {
         let v = inst_value(lua, r)?;
         world(lua)?.fire(cs, &format!("TagRemoved:{tag}"), vec![v]);
     }
+    domains::services::note_collection_event(lua, "tag", r, None);
     Ok(())
 }
 
@@ -5153,19 +5256,7 @@ pub(crate) fn json_encode(lua: &Lua, v: &Value) -> mlua::Result<String> {
 }
 
 fn json_number(n: f64, out: &mut String) {
-    if n.is_nan() {
-        out.push_str(r#"{"m":null,"t":"numeric","v":"nan"}"#);
-        return;
-    }
-    if n.is_infinite() {
-        out.push_str(if n > 0.0 {
-            r#"{"m":null,"t":"numeric","v":"inf"}"#
-        } else {
-            r#"{"m":null,"t":"numeric","v":"-inf"}"#
-        });
-        return;
-    }
-    out.push_str(&js_number(n));
+    json::write_json_number(n, out);
 }
 
 /// JavaScript's Number#toString (ECMA-262 Number::toString, radix 10) with
@@ -5208,9 +5299,24 @@ pub(crate) fn js_number(n: f64) -> String {
     s
 }
 
-fn json_string(s: &[u8], out: &mut String) {
-    let s = String::from_utf8_lossy(s);
-    out.push_str(&serde_json::to_string(s.as_ref()).unwrap_or_else(|_| "\"\"".into()));
+fn json_string(s: &[u8], out: &mut String) -> mlua::Result<()> {
+    let text = std::str::from_utf8(s).map_err(|_| rt_err("Can't convert to JSON"))?;
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    Ok(())
 }
 
 fn json_write(
@@ -5224,17 +5330,17 @@ fn json_write(
         Value::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Integer(i) => json_number(*i as f64, out),
         Value::Number(n) => json_number(*n, out),
-        Value::String(s) => json_string(&s.as_bytes(), out),
+        Value::String(s) => json_string(&s.as_bytes(), out)?,
         Value::Buffer(b) => {
             out.push_str(r#"{"m":null,"t":"buffer","base64":"#);
             let enc = crate::runtime::domains::services::encoding::base64_encode(&b.to_vec());
-            json_string(&enc, out);
+            json_string(&enc, out)?;
             out.push('}');
         }
         Value::Table(t) => {
-            // Stack-slot depth limit matching Roblox (300 max; credit roblox-engine-emulator):
+            // Stack-slot depth limit matching Roblox (300 max; credit r-engine (Anime-Vanguards)):
             // checked before cycle detection so deep rings hit the stack limit first.
-            if height > 300 {
+            if path.len() >= 300 {
                 return Err(rt_err("Max lua stack size reached"));
             }
             let p = t.to_pointer();
@@ -5256,34 +5362,12 @@ fn json_write(
                 let mut first = true;
                 for pair in t.pairs::<Value, Value>() {
                     let (k, v) = pair?;
-                    let key = match &k {
-                        Value::String(s) => String::from_utf8_lossy(&s.as_bytes()).into_owned(),
-                        Value::Number(n) => {
-                            let i = if n.is_finite() && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 {
-                                n.trunc() as i64
-                            } else {
-                                i64::MIN
-                            };
-                            i.to_string()
-                        }
-                        Value::Integer(i) => i.to_string(),
-                        Value::Boolean(_) | Value::Thread(_) | Value::Nil | Value::LightUserData(_) | Value::Error(_) | Value::Other(..) => {
-                            return Err(rt_err("Invalid table key type used"))
-                        }
-                        // "<Table> (table: 0x…)", "<Vector3> (1, 2, 3)",
-                        // "<Instance> (Workspace)", "<Function> (function: 0x…)".
-                        _ => {
-                            let g = lua.globals();
-                            let text = g.get::<mlua::Function>("tostring")?.call::<String>(k.clone())?;
-                            let cap = table_key_type_tag(&k);
-                            format!("<{cap}> ({text})")
-                        }
-                    };
+                    let key = table_key_name(lua, t, &k)?;
                     out.push(if first { '{' } else { ',' });
                     first = false;
-                    json_string(key.as_bytes(), out);
+                    json_string(&key, out)?;
                     out.push(':');
-                    json_write(lua, &v, out, path, height + 2)?;
+                    json_write(lua, &v, out, path, height + 1)?;
                 }
                 // An empty table is "[]" in Roblox's JSONEncode.
                 out.push_str(if first { "[]" } else { "}" });
@@ -5295,6 +5379,64 @@ fn json_write(
         _ => out.push_str("null"),
     }
     Ok(())
+}
+
+pub(crate) fn table_key_name(lua: &Lua, table: &mlua::Table, k: &Value) -> mlua::Result<Vec<u8>> {
+    match k {
+        Value::String(s) => Ok(s.as_bytes().to_vec()),
+        Value::Integer(i) => Ok(i.to_string().into_bytes()),
+        Value::Number(n) => {
+            let i = if n.is_finite() && *n >= -9_223_372_036_854_775_808.0 && *n < 9_223_372_036_854_775_808.0 {
+                *n as i64
+            } else {
+                i64::MIN
+            };
+            Ok(i.to_string().into_bytes())
+        }
+        Value::Boolean(_) | Value::Thread(_) | Value::Nil | Value::LightUserData(_) | Value::Error(_) | Value::Other(..) => {
+            Err(rt_err("Invalid table key type used"))
+        }
+        _ => {
+            let g = lua.globals();
+            let pcall: mlua::Function = g.get("pcall")?;
+            let tostr: mlua::Function = g.get("tostring")?;
+            let res: MultiValue = pcall.call((tostr, k.clone()))?;
+            let mut it = res.into_iter();
+            let ok = matches!(it.next(), Some(Value::Boolean(true)));
+            let first = it.next().unwrap_or(Value::Nil);
+            if !ok {
+                // (a table or nil it raised is raised as itself: REE
+                // tools/parity/expected/table_keys.txt "json tostring error
+                // table: error the table raised: true")
+                if !matches!(first, Value::String(_) | Value::Integer(_) | Value::Number(_)) {
+                    lua.set_named_registry_value("__rs_raw_err", first)?;
+                    return Err(rt_err(crate::cmeta::RAW_ERROR));
+                }
+                let err_fn: mlua::Function = g.get("error")?;
+                let _: () = err_fn.call((first, 0))?;
+                return Err(rt_err("error"));
+            }
+            let shown = match first {
+                Value::String(s) => s.to_string_lossy(),
+                _ => String::new(),
+            };
+            let scripted = matches!(k, Value::Table(_)) || crate::cmeta::lua_typeof(lua, k) == "userdata";
+            if scripted {
+                let next_fn: mlua::Function = g.get("next")?;
+                let nres: MultiValue = pcall.call((next_fn, table.clone(), k.clone()))?;
+                let mut nit = nres.into_iter();
+                let nok = matches!(nit.next(), Some(Value::Boolean(true)));
+                let nfirst = nit.next().unwrap_or(Value::Nil);
+                if !nok {
+                    let err_fn: mlua::Function = g.get("error")?;
+                    let _: () = err_fn.call((nfirst, 0))?;
+                    return Err(rt_err("invalid key to 'next'"));
+                }
+            }
+            let cap = table_key_type_tag_lua(lua, k);
+            Ok(format!("<{cap}> ({shown})").into_bytes())
+        }
+    }
 }
 
 pub(crate) fn table_key_type_tag(k: &Value) -> String {
@@ -5322,7 +5464,7 @@ pub(crate) fn table_key_type_tag(k: &Value) -> String {
                     "BrickColor" => "int".into(),
                     "Rect" => "Rect2D".into(),
                     "RBXScriptConnection" => "Connection".into(),
-                    "Enum" | "Enums" | "RotationCurveKey" | "FloatCurveKey" | "ValueCurveKey" | "userdata" => "null".into(),
+                    "Enum" | "Enums" | "RotationCurveKey" | "userdata" => "null".into(),
                     _ => {
                         let mut ch = s.chars();
                         ch.next().map(|c| c.to_uppercase().chain(ch).collect()).unwrap_or(s)
@@ -5332,6 +5474,33 @@ pub(crate) fn table_key_type_tag(k: &Value) -> String {
         }
         _ => k.type_name().into(),
     }
+}
+
+pub(crate) fn table_key_type_tag_lua(lua: &Lua, k: &Value) -> String {
+    if let Value::UserData(_) = k {
+        let mut tf = crate::cmeta::lua_typeof(lua, k);
+        if tf == "userdata" {
+            // (the library's params types answer typeof themselves: REE
+            // tools/parity/expected/table_keys.txt "<RaycastParams>")
+            if let Ok(Value::String(s)) = lua.globals().get::<mlua::Function>("typeof").and_then(|f| f.call::<Value>(k.clone())) {
+                tf = s.to_string_lossy();
+            }
+        }
+        if !tf.is_empty() && tf != "userdata" {
+            return match tf.as_str() {
+                "EnumItem" => "token".into(),
+                "InstanceHandle" => "InstanceRef".into(),
+                "CFrame" => "CoordinateFrame".into(),
+                "BrickColor" => "int".into(),
+                "Rect" => "Rect2D".into(),
+                "RBXScriptSignal" => "EventInstance".into(),
+                "RBXScriptConnection" => "Connection".into(),
+                "Enum" | "Enums" | "RotationCurveKey" => "null".into(),
+                _ => tf,
+            };
+        }
+    }
+    table_key_type_tag(k)
 }
 
 pub(crate) fn from_json(lua: &Lua, v: &serde_json::Value) -> mlua::Result<Value> {
@@ -5441,62 +5610,45 @@ fn joint_class(class: &str) -> bool {
             | "Motor"
             | "Motor6D"
             | "WeldConstraint"
-            | "VelocityMotor"
-            | "Rotate"
-            | "RotateP"
-            | "RotateV"
     )
 }
 
-/// BreakJoints: destroys joints connected to parts at or under `r` (even if
-/// parented outside `r`), without destroying unrelated joints merely parented
-/// inside `r` (verified Studio Section 2 oracle).
+/// BreakJoints: takes out the joints in the lists of the parts at or under
+/// `r` (wherever the joints are parented): each part's active rigid
+/// JointInstances and AnimationConstraints, then its WeldConstraints; not a
+/// RigidConstraint, a Rotate, a disabled or half-set joint, or one out of
+/// every world (REE part_methods "part-break", "out-break").
 fn break_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
     let joints: Vec<Ref> = {
         let w = world(lua)?;
         let d = w.d();
-        let parts: HashSet<Ref> = d
-            .dom
-            .descendants_of(r)
-            .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .map(|i| i.referent())
-            .collect();
+        if d.workspace().is_none() {
+            return Ok(());
+        }
+        let parts: Vec<Ref> = d.dom.descendants_of(r).filter(|i| doc::is_a(&i.class, "BasePart")).map(|i| i.referent()).collect();
         if parts.is_empty() {
             return Ok(());
         }
         let mut seen: rustc_hash::FxHashSet<Ref> = Default::default();
-        let mut js: Vec<Ref> = Vec::new();
-        let breakable_joint = |c: &str| -> bool {
-            (joint_class(c) && c != "RigidConstraint") || c == "AnimationConstraint"
-        };
-        // Joints anywhere in Workspace/WorldModel/JointsService that hold one of these parts.
-        if d.workspace().is_some() {
-            domains::world::part::with_graph(d, |g| {
-                for &p in &parts {
-                    for j in g.joints_of(p) {
-                        if seen.insert(j) && d.class_of(j).is_some_and(|c| breakable_joint(&c)) {
-                            js.push(j);
-                        }
+        let (mut first, mut last) = (Vec::new(), Vec::new());
+        domains::world::part::with_graph(d, |g| {
+            for &p in &parts {
+                for j in g.joints_of(p) {
+                    let Some(class) = d.class_of(j) else { continue };
+                    let jointed = joint_class(&class) || class == "AnimationConstraint";
+                    if !jointed || !seen.insert(j) {
+                        continue;
+                    }
+                    if class == "WeldConstraint" {
+                        last.push(j);
+                    } else {
+                        first.push(j);
                     }
                 }
-            });
-        }
-        // Also detach joints under `r` (e.g. outside Workspace) ONLY if connected to a part in `parts`.
-        let touches_part = |j: Ref| -> bool {
-            if let Some((a, b)) = rustudio_core::body::joint_parts(d, j) {
-                return parts.contains(&a) || parts.contains(&b);
             }
-            ["Part0", "Part1"].iter().any(|k| {
-                matches!(d.prop(j, k), Some(Variant::Ref(p)) if parts.contains(&p))
-            })
-        };
-        for i in d.dom.descendants_of(r) {
-            let j = i.referent();
-            if breakable_joint(&i.class) && touches_part(j) && seen.insert(j) {
-                js.push(j);
-            }
-        }
-        js
+        });
+        first.extend(last);
+        first
     };
     for j in joints {
         let _ = set_parent(lua, j, Ref::none());
@@ -5573,8 +5725,11 @@ fn sound_key_of(r: Ref) -> u64 {
 
 /// A parentless instance of any class (Mouse, Tween, AnimationTrack…).
 pub fn create_any(lua: &Lua, class: &str) -> mlua::Result<Ref> {
+    // The engine's mice keep the default Name "Instance" (Studio 0.747: REE
+    // parent_locks, "The Parent property of Instance is locked").
+    let name = if class == "PlayerMouse" { "Instance" } else { class };
     let mut w = world(lua)?;
-    let r=w.dm().dom.insert(Ref::none(), InstanceBuilder::new(class).with_name(class));
+    let r=w.dm().dom.insert(Ref::none(), InstanceBuilder::new(class).with_name(name));
     drop(w);
     super::domains::assets_cloud::scene::track_instance(lua,r)?;
     Ok(r)
@@ -5595,14 +5750,15 @@ fn sound_time(w: &World, r: Ref) -> f64 {
         .unwrap_or_else(|| sound_set_time(w, r))
 }
 
-/// The TimePosition a script set (stored), where the next Play() starts.
+/// The TimePosition a script set (stored), where the next Play() starts. A
+/// sound no asset loaded keeps what was written, a negative time too (REE
+/// sound_transport "empty tp write -1 reads -1").
 fn sound_set_time(w: &World, r: Ref) -> f64 {
     match w.d().prop(r, "TimePosition") {
         Some(Variant::Float64(v)) => v,
         Some(Variant::Float32(v)) => v as f64,
         _ => 0.0,
     }
-    .max(0.0)
 }
 
 /// Sound playback requests. `events` is false for Sound.Playing writes,
@@ -5640,6 +5796,10 @@ pub fn sound_ev(lua: &Lua, r: Ref, cmd: SoundCmd, events: bool) -> mlua::Result<
     if world(lua)?.mode == RunMode::Edit && matches!(cmd, SoundCmd::Play | SoundCmd::Resume) {
         super::domains::media::touch_sound(lua, r)?;
     }
+    // A Sound with no parent fires none of its transport events, though its
+    // Playing changes (REE sound_outside "empty unparented play Playing=true
+    // | Changed(Playing)"); one in a parentless Folder fires them.
+    let events = events && world(lua)?.d().dom.get_by_ref(r).is_some_and(|i| i.parent().is_some());
     if events && (cmd != SoundCmd::Play || !was_playing) {
         let ev = match cmd {
             SoundCmd::Play => "Played",
@@ -5653,7 +5813,13 @@ pub fn sound_ev(lua: &Lua, r: Ref, cmd: SoundCmd, events: bool) -> mlua::Result<
             _ => String::new(),
         };
         let s = Value::String(lua.create_string(&sid)?);
-        world(lua)?.fire(r, ev, vec![s]);
+        {
+            let mut w = world(lua)?;
+            w.fire(r, ev, vec![s]);
+            if w.side == Side::Server && w.has_peer {
+                w.record(RepOp::Event(r, ev));
+            }
+        }
         flush_immediate(lua);
     }
     let playing = matches!(cmd, SoundCmd::Play | SoundCmd::Resume);
@@ -6484,37 +6650,18 @@ pub(crate) fn seed_unlaid(w: &mut World, r: Ref) {
 /// match Studio (and `domains/gui_input.luau`).
 fn scrolling_sizes(w: &mut World, r: Ref) -> ([f32; 2], [f32; 2]) {
     let _styled = crate::gui::enter_styled(w.d().id);
-    let size = drawn_box(w, r).map_or_else(|| abs_now(w, r).size, |b| b.size);
-    let d = w.d();
-    let cs = match crate::gui::eff_prop(d, r, "CanvasSize") {
-        Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
-        _ => [0.0, 0.0, 2.0, 0.0],
-    };
-    let thickness = rustudio_render::scene::f32_of(crate::gui::eff_prop(d, r, "ScrollBarThickness")).unwrap_or(12.0);
-    let gutter = if thickness > 0.0 { thickness + 1.0 } else { 0.0 };
-    let sd = rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, r, "ScrollingDirection")).unwrap_or(4);
-    let can_x = sd != 2;
-    let can_y = sd != 1;
-    let laid = w.input.gui_layout.get(&r).copied();
-    let canvas = match laid {
-        Some(b) => b.canvas_for(cs).or(b.canvas).unwrap_or([
-            (cs[0] * size[0] + cs[1]).max(size[0]),
-            (cs[2] * size[1] + cs[3]).max(size[1]),
-        ]),
-        None => [
-            (cs[0] * size[0] + cs[1]).max(size[0]),
-            (cs[2] * size[1] + cs[3]).max(size[1]),
-        ],
-    };
-    let window = laid.and_then(|b| b.window).unwrap_or_else(|| {
-        let show_v = can_y && canvas[1] > size[1] + 0.5;
-        let show_h = can_x && canvas[0] > size[0] + 0.5;
-        [
-            if show_v { (size[0] - gutter).max(0.0) } else { size[0] },
-            if show_h { (size[1] - gutter).max(0.0) } else { size[1] },
-        ]
-    });
-    (canvas, window)
+    if let Some(b) = w.input.gui_layout.get(&r).filter(|_| !layout_needs_read(w, r)) {
+        if let (Some(canvas), Some(window)) = (b.canvas, b.window) {
+            return (canvas, window);
+        }
+    }
+    let bounds = abs_now(w, r);
+    let scale = layout_scale(w, r);
+    let geom = scroll_geometry_now(w, r, bounds.size, scale);
+    let [x, y] = [0, 1].map(|i| crate::gui::scroll_extents(
+        bounds.pos[i], bounds.size[i], geom.bars[i], geom.canvas[i], geom.local_inset[i].is_some(),
+    ));
+    ([x.0, y.0], [x.1, y.1])
 }
 
 #[derive(Clone, Copy)]
@@ -6522,6 +6669,8 @@ struct ScrollGeometry {
     canvas: [f32; 2],
     window: [f32; 2],
     content: [f32; 2],
+    bars: [f32; 2],
+    local_inset: [Option<f32>; 2],
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -6541,7 +6690,7 @@ fn scroll_geometry(
         Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
         _ => [0.0, 0.0, 2.0, 0.0],
     };
-    let raw = [cs[0] * parent_size[0] + cs[1] * scale, cs[2] * parent_size[1] + cs[3] * scale];
+    let raw = crate::gui::canvas_size(cs, parent_size, scale);
     let auto = enum_u32(crate::gui::eff_prop(d, r, "AutomaticCanvasSize")).unwrap_or(0);
     let nominal = [raw[0].max(size[0]), raw[1].max(size[1])];
     let canvas = if auto == 0 {
@@ -6554,51 +6703,92 @@ fn scroll_geometry(
         ]
     };
     let direction = enum_u32(crate::gui::eff_prop(d, r, "ScrollingDirection")).unwrap_or(4);
-    let vbar = direction != 1 && canvas[1] > size[1] + 0.5;
-    let hbar = direction != 2 && canvas[0] > size[0] + 0.5;
     let thickness = f32_of(crate::gui::eff_prop(d, r, "ScrollBarThickness")).unwrap_or(12.0);
-    let gutter = if thickness > 0.0 { (thickness + 1.0) * scale } else { 0.0 };
-    let window = [
-        (size[0] - if vbar { gutter } else { 0.0 }).max(0.0),
-        (size[1] - if hbar { gutter } else { 0.0 }).max(0.0),
-    ];
+    let border = f32_of(crate::gui::eff_prop(d, r, "BorderSizePixel")).unwrap_or(1.0).max(0.0);
+    let gutter = if thickness > 0.0 { (thickness + border) * scale } else { 0.0 };
+    let mut vbar = direction != 1 && canvas[1] > size[1];
+    let mut hbar = direction != 2 && canvas[0] > size[0];
+    hbar |= vbar && direction != 2 && raw[0] >= size[0] - gutter;
+    vbar |= hbar && direction != 1 && raw[1] >= size[1] - gutter;
+    let bars = [if vbar { gutter } else { 0.0 }, if hbar { gutter } else { 0.0 }];
+    let window = [size[0] - bars[0], size[1] - bars[1]];
     let inset = |name, shown| match enum_u32(crate::gui::eff_prop(d, r, name)).unwrap_or(0) {
         2 => gutter,
         1 if shown => gutter,
         _ => 0.0,
     };
     let insets = [inset("VerticalScrollBarInset", vbar), inset("HorizontalScrollBarInset", hbar)];
-    let content = [
-        (if auto & 1 != 0 { size[0] } else { canvas[0] }).min(canvas[0] - insets[0]).max(0.0),
-        (if auto & 2 != 0 { size[1] } else { canvas[1] }).min(canvas[1] - insets[1]).max(0.0),
-    ];
-    ScrollGeometry { canvas, window, content }
+    let canvas = std::array::from_fn(|i| {
+        let extent = if auto & (1 << i) == 0 { raw[i] } else { canvas[i] };
+        extent.max(size[i] - insets[i])
+    });
+    let local_inset = std::array::from_fn(|i| {
+        (insets[i] > 0.0 && canvas[i] == window[i]).then_some(thickness + border)
+    });
+    let content = std::array::from_fn(|i| if auto & (1 << i) == 0 { canvas[i] } else { size[i] });
+    ScrollGeometry { canvas, window, content, bars, local_inset }
 }
 
 pub(crate) fn scrolling_prop(lua: &Lua, r: Ref, key: &str) -> mlua::Result<Value> {
     let mut w = world(lua)?;
     abs_scan(&mut w);
-    let laid = w.input.gui_layout.get(&r)
-        .filter(|_| !layout_needs_read(&w, r));
-    let cached = laid.and_then(|b| if key == "AbsoluteCanvasSize" { b.canvas } else { b.window });
-    let value = if let Some(v) = cached {
-        v
-    } else {
-        let size = abs_now(&mut w, r).size;
-        let scale = layout_scale(&mut w, r);
-        let geom = scroll_geometry_now(&mut w, r, size, scale);
-        if key == "AbsoluteCanvasSize" { geom.canvas } else { geom.window }
-    };
+    let (canvas, window) = scrolling_sizes(&mut w, r);
+    let value = if key == "AbsoluteCanvasSize" { canvas } else { window };
     Ok(Value::UserData(lua.create_userdata(LVector2(glam::Vec2::from_array(value)))?))
 }
 
 fn scroll_geometry_now(w: &mut World, r: Ref, size: [f32; 2], scale: f32) -> ScrollGeometry {
-    let basis = w.read_layout.get(&r).and_then(|l| l.scroll_basis)
-        .or_else(|| w.input.gui_layout.get(&r)?.canvas_fit.map(|f| f.basis))
-        .unwrap_or(size);
+    // (a frame with no GUI above it, unparented or in storage, takes its
+    // CanvasSize's scale against its own size: a Roblox 0.747 client, RUR
+    // fixtures/layout-canvas-unparented.luau U_*, as the Anime-Vanguards
+    // r-interface project measured it)
+    let d = w.doc.as_ref().expect("checked by World::d");
+    let mut up = d.dom.get_by_ref(r).map(|i| i.parent());
+    let mut under_gui = false;
+    for _ in 0..64 {
+        let Some(i) = up.and_then(|p| d.dom.get_by_ref(p)) else { break };
+        if doc::is_a(&i.class, "GuiBase2d") {
+            under_gui = true;
+            break;
+        }
+        up = Some(i.parent());
+    }
+    let basis = if under_gui {
+        w.read_layout.get(&r).and_then(|l| l.scroll_basis)
+            .or_else(|| w.input.gui_layout.get(&r)?.canvas_fit.map(|f| f.basis))
+            .unwrap_or(size)
+    } else {
+        size
+    };
     let d = w.doc.as_ref().expect("checked by World::d");
     ReadLayout::entry(&mut w.read_layout, d, r).scroll_geometry(d, r, ScrollSizeInputs {
         size, parent_size: basis, scale,
+    })
+}
+
+/// How far a ScrollingFrame's CanvasPosition may go on each axis as it lays
+/// out now (a write is clamped there at once): the canvas less the window on
+/// an axis that scrolls, the window as the bars leave it even when that is
+/// negative (a 3 x 1 frame with 7 + 1 px bars and a 16.1 x 9.3 canvas takes
+/// up to 21.1 x 16.3: RUR fixtures/layout-canvas-unparented.luau U_p4c),
+/// unbounded on an AutomaticCanvasSize axis. A frame of no size scrolls
+/// over its whole canvas and bars (U_full_offsets: 0 x 0 over a 200 x 400
+/// canvas takes up to 213 x 413).
+pub(crate) fn canvas_position_range(w: &mut World, r: Ref) -> [f32; 2] {
+    let size = abs_now(w, r).size;
+    let auto = rustudio_render::scene::enum_u32(w.d().prop(r, "AutomaticCanvasSize")).unwrap_or(0);
+    let scale = layout_scale(w, r);
+    let g = scroll_geometry_now(w, r, size, scale);
+    // (bars[0] is the vertical bar's width, bars[1] the horizontal one's
+    // height: an axis scrolls when the bar across it shows)
+    std::array::from_fn(|i| {
+        if auto & (1 << i) != 0 {
+            f32::INFINITY
+        } else if g.bars[1 - i] > 0.0 || g.canvas[i] > size[i] {
+            (g.canvas[i] - g.window[i]).max(0.0)
+        } else {
+            0.0
+        }
     })
 }
 
@@ -6676,7 +6866,8 @@ struct AbsStart {
 /// A TextBounds measured for a read (`text_bounds_kept`), for the box size
 /// it was measured in, kept like `AbsMemo`.
 pub(crate) struct TextMemo {
-    size: [u32; 2],
+    /// The box size and UIScale product it was measured with (bits).
+    size: [u32; 3],
     at: u64,
     t: Option<[f32; 2]>,
 }
@@ -6740,6 +6931,9 @@ fn abs_memo_holds(w: &World, m: &AbsMemo) -> bool {
 /// time.)
 pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
     let _styled = crate::gui::enter_styled(w.d().id);
+    // (a play server measures no text: AutomaticSize grows by none, REE
+    // server gui_server "text 80 10 ... automatic 0 0 @ 5 100")
+    let _untexted = super::server_gui::on_demand(w).then(crate::gui::text_unmeasured);
     abs_scan(w);
     if w.input.gui_layout_gen == 0 {
         return abs_compute(w, r, None);
@@ -6793,6 +6987,150 @@ pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
     b
 }
 
+/// Records the last laid-out relative placement `[rel_x, rel_y, anchor_x, anchor_y]` for
+/// every `GuiObject` in `r` (through `Folder`s) leaving a `LayerCollector` tree (`gui_detached`).
+pub(crate) fn record_detached_gui_placements(w: &mut World, r: Ref, old_parent: Ref) {
+    let holder = {
+        let d = w.d();
+        let mut cur = old_parent;
+        let mut found = None;
+        for _ in 0..64 {
+            let Some(i) = d.dom.get_by_ref(cur) else { break };
+            if doc::is_a(&i.class, "GuiBase2d") {
+                found = Some(cur);
+                break;
+            }
+            if i.class.as_str() != "Folder" {
+                break;
+            }
+            cur = i.parent();
+        }
+        found
+    };
+    let Some(holder) = holder else { return };
+    let hb = abs_now(w, holder);
+    let (cpos, parent_scale, holder_grid) = {
+        let d = w.d();
+        let mut sc = 1.0f32;
+        let mut cur = holder;
+        for _ in 0..64 {
+            let Some(i) = d.dom.get_by_ref(cur) else { break };
+            for &ch in i.children() {
+                if d.class_of(ch).as_deref() == Some("UIScale") {
+                    sc *= rustudio_render::scene::f32_of(crate::gui::eff_prop(d, ch, "Scale")).unwrap_or(1.0);
+                }
+            }
+            if doc::is_a(&i.class, "LayerCollector") {
+                break;
+            }
+            cur = i.parent();
+        }
+        let mut cpos = hb.pos;
+        let mut is_grid = false;
+        let mut is_list = false;
+        if let Some(hi) = d.dom.get_by_ref(holder) {
+            for &ch in hi.children() {
+                match d.class_of(ch).as_deref() {
+                    Some("UIPadding") => {
+                        let u = |name: &str| match crate::gui::eff_prop(d, ch, name) {
+                            Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
+                            _ => [0.0, 0.0],
+                        };
+                        let (l, t) = (u("PaddingLeft"), u("PaddingTop"));
+                        cpos[0] += l[0] * hb.size[0] + l[1] * sc;
+                        cpos[1] += t[0] * hb.size[1] + t[1] * sc;
+                    }
+                    Some("UIGridLayout") => is_grid = true,
+                    Some("UIListLayout") => is_list = true,
+                    _ => {}
+                }
+            }
+        }
+        (cpos, if sc > 0.0 { sc } else { 1.0 }, (is_grid, is_list))
+    };
+    let place = |w: &mut World, node: Ref| -> [f32; 4] {
+        let mut b = abs_now(w, node);
+        if hb.rot != 0.0 {
+            // (in the parent's terms: before its rotation, REE
+            // tools/parity/expected/server/gui_detached.txt "rotated
+            // frame | 5 1 @ 341 6 | detached 5 1 @ 4 6")
+            let hc = [hb.pos[0] + hb.size[0] * 0.5, hb.pos[1] + hb.size[1] * 0.5];
+            let (dx, dy) = (b.pos[0] + b.size[0] * 0.5 - hc[0], b.pos[1] + b.size[1] * 0.5 - hc[1]);
+            let (sn, cs) = (-(hb.rot as f64)).to_radians().sin_cos();
+            let (sn, cs) = (sn as f32, cs as f32);
+            b.pos = [hc[0] + cs * dx - sn * dy - b.size[0] * 0.5, hc[1] + sn * dx + cs * dy - b.size[1] * 0.5];
+        }
+        let (ax, ay) = if holder_grid.0 {
+            (0.5, 0.5)
+        } else if holder_grid.1 {
+            (0.0, 0.0)
+        } else {
+            let a = crate::gui::anchor_point(w.d(), node);
+            (a[0], a[1])
+        };
+        let (scroll_x, scroll_y) = {
+            let d = w.d();
+            if d.class_of(holder).as_deref() == Some("ScrollingFrame") {
+                match d.prop(holder, "CanvasPosition") {
+                    Some(Variant::Vector2(p)) => (p.x, p.y),
+                    _ => (0.0, 0.0),
+                }
+            } else {
+                (0.0, 0.0)
+            }
+        };
+        let rel_x = (b.pos[0] + scroll_x + ax * b.size[0] - cpos[0]) / parent_scale;
+        let rel_y = (b.pos[1] + scroll_y + ay * b.size[1] - cpos[1]) / parent_scale;
+        [rel_x, rel_y, ax, ay]
+    };
+    // A layout isn't run again before the frame: an item leaving after
+    // another this frame keeps the cell or row it had (REE
+    // tools/parity/expected/server/gui_detached.txt "grid, detached 10 10 @
+    // 25 15 | 10 10 @ 90 15"), so the first to leave notes them all.
+    let laid_out = holder_grid.0 || holder_grid.1;
+    let stamp = w.time.to_bits();
+    if laid_out && w.layout_left.0 != stamp {
+        w.layout_left = (stamp, Default::default());
+    }
+    let mut pending = vec![r];
+    while let Some(node) = pending.pop() {
+        let cls = w.d().class_of(node);
+        if cls.as_deref().is_some_and(|c| doc::is_a(c, "GuiObject")) {
+            let kept = if laid_out {
+                if !w.layout_left.1.contains_key(&node) {
+                    let items: Vec<Ref> = {
+                        let d = w.d();
+                        d.dom.get_by_ref(holder).map_or_else(Vec::new, |i| {
+                            i.children()
+                                .iter()
+                                .copied()
+                                .filter(|&k| d.class_of(k).as_deref().is_some_and(|c| doc::is_a(c, "GuiObject")))
+                                .collect()
+                        })
+                    };
+                    for k in items {
+                        if !w.layout_left.1.contains_key(&k) {
+                            let p = place(w, k);
+                            w.layout_left.1.insert(k, p);
+                        }
+                    }
+                }
+                match w.layout_left.1.remove(&node) {
+                    Some(p) => p,
+                    None => place(w, node),
+                }
+            } else {
+                place(w, node)
+            };
+            w.kept_gui_pos.insert(node, kept);
+        } else if cls.as_deref() == Some("Folder") {
+            if let Some(kids) = w.d().dom.get_by_ref(node).map(|i| i.children().to_vec()) {
+                pending.extend(kids);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Box reads `abs_now` worked out rather than kept.
@@ -6803,6 +7141,22 @@ thread_local! {
 /// else measured now in the object's box (Studio lays it out on the read),
 /// else (not measurable yet) estimated from the text length and TextSize.
 pub(crate) fn text_bounds_read(w: &mut World, r: Ref) -> [f32; 2] {
+    {
+        let d = w.d();
+        let mut cur = r;
+        let mut has_lc = false;
+        for _ in 0..64 {
+            let Some(i) = d.dom.get_by_ref(cur) else { break };
+            if doc::is_a(&i.class, "LayerCollector") {
+                has_lc = true;
+                break;
+            }
+            cur = i.parent();
+        }
+        if !has_lc {
+            return [0.0, 0.0];
+        }
+    }
     let _styled = crate::gui::enter_styled(w.d().id);
     let drawn = w.input.gui_layout.get(&r).and_then(|b| b.text);
     let measured = match drawn {
@@ -6826,21 +7180,24 @@ pub(crate) fn text_bounds_read(w: &mut World, r: Ref) -> [f32; 2] {
 }
 
 /// `gui::text_bounds_now` for a read in a box of `size` (right after
-/// `abs_now` read that box), kept until the object or one of its
-/// UIComponents changes (`stamp_change`) or the faces do (`AbsMemoKey`).
+/// `abs_now` read that box) under the UIScales above and on the object
+/// (`layout_scale`: its text is laid out at TextSize x their product, as
+/// the walk draws it), kept until the object or one of its UIComponents
+/// changes (`stamp_change`) or the faces do (`AbsMemoKey`).
 fn text_bounds_kept(w: &mut World, r: Ref, size: [f32; 2]) -> Option<[f32; 2]> {
+    let scale = layout_scale(w, r);
     if w.input.gui_layout_gen == 0 {
-        return crate::gui::text_bounds_now(w.d(), r, size, 1.0);
+        return crate::gui::text_bounds_now(w.d(), r, size, scale);
     }
-    let key = size.map(f32::to_bits);
+    let key = [size[0].to_bits(), size[1].to_bits(), scale.to_bits()];
     if let Some(m) = w.text_memo.get(&r) {
         if m.size == key && w.abs_stamps.get(&r).is_none_or(|&s| s <= m.at) {
             #[cfg(test)]
-            assert_eq!(crate::gui::text_bounds_now(w.d(), r, size, 1.0), m.t, "a kept TextBounds differs from measuring it");
+            assert_eq!(crate::gui::text_bounds_now(w.d(), r, size, scale), m.t, "a kept TextBounds differs from measuring it");
             return m.t;
         }
     }
-    let t = crate::gui::text_bounds_now(w.d(), r, size, 1.0);
+    let t = crate::gui::text_bounds_now(w.d(), r, size, scale);
     w.text_memo.insert(r, TextMemo { size: key, at: w.abs_clock, t });
     t
 }
@@ -6903,11 +7260,34 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
         let (pos, size) = gui_rect(w, r, 0);
         return AbsBox { pos, size, rot: 0.0 };
     }
-    let start = abs_start(w, &chain, None);
+    let has_layer_collector = chain
+        .last()
+        .and_then(|&t| d.class_of(t))
+        .is_some_and(|cls| doc::is_a(&cls, "LayerCollector"));
+    let top_detached_gui = if has_layer_collector {
+        None
+    } else {
+        chain.iter().rposition(|&x| d.class_of(x).is_some_and(|cls| doc::is_a(&cls, "GuiObject")))
+    };
+    let start = if has_layer_collector {
+        abs_start(w, &chain, None)
+    } else {
+        // Detached GuiObjects (no LayerCollector ancestor) lay out against a zero root box;
+        // the outermost GuiObject itself sits at (0, 0) regardless of its Position/AnchorPoint.
+        let top_idx = top_detached_gui.unwrap_or(chain.len() - 1);
+        AbsStart {
+            idx: top_idx + 1,
+            b: AbsBox { pos: [0.0, 0.0], size: [0.0, 0.0], rot: 0.0 },
+            basis: [0.0, 0.0],
+            rect: false,
+        }
+    };
     if let Some(rec) = rec.as_deref_mut() {
-        rec.start = Some(start);
+        if has_layer_collector {
+            rec.start = Some(start);
+        }
     }
-    if start.idx == 0 {
+    if has_layer_collector && start.idx == 0 {
         if let Some(rec) = rec {
             rec.chain = chain;
         }
@@ -6917,11 +7297,16 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
     let drawn = |x: Ref| layout.get(&x).map(|b| AbsBox { pos: b.pos, size: b.size, rot: b.rot });
     let (base_idx, mut cur) = (start.idx, start.b);
     // UIScale above: offsets of the objects below grow with it.
-    let mut scale: f32 = chain[base_idx..].iter()
-        .map(|&r| ReadLayout::entry(&mut w.read_layout, d, r).own_scale)
-        .product();
-    let mut cur_ref = chain[base_idx];
+    let mut scale: f32 = if base_idx < chain.len() {
+        chain[base_idx..].iter()
+            .map(|&r| ReadLayout::entry(&mut w.read_layout, d, r).own_scale)
+            .product()
+    } else {
+        1.0
+    };
+    let mut cur_ref = if base_idx < chain.len() { chain[base_idx] } else { Ref::none() };
     let mut scroll_basis = start.basis;
+    let mut local_size = if scale > 0.0 { cur.size.map(|v| v / scale) } else { cur.size };
     for k in (0..base_idx).rev() {
         let x = chain[k];
         let Some(class) = d.class_of(x) else { break };
@@ -6929,11 +7314,7 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
             // Folders (and the like) hold GUI objects without a box of their own.
             continue;
         }
-        let child_of = |p: Ref, cls: &str| {
-            d.dom
-                .get_by_ref(p)
-                .and_then(|i| i.children().iter().copied().find(|k| d.class_of(*k).is_some_and(|c| doc::is_a(&c, cls))))
-        };
+        let child_of = |p, cls| crate::gui::child_of_class(d, p, cls);
         let auto = rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, x, "AutomaticSize")).unwrap_or(0);
         let u2 = |name: &str| match crate::gui::eff_prop(d, x, name) {
             Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
@@ -6942,17 +7323,28 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
         // The parent's content box (inside its UIPadding), unturned.
         let (mut cpos, mut csize) = (cur.pos, cur.size);
         let parent_layout = ReadLayout::entry(&mut w.read_layout, d, cur_ref);
+        let mut basis = local_size;
         if d.class_of(cur_ref).as_deref() == Some("ScrollingFrame") {
-            let ScrollGeometry { canvas, window, content } = parent_layout.scroll_geometry(d, cur_ref, ScrollSizeInputs {
+            let geom = parent_layout.scroll_geometry(d, cur_ref, ScrollSizeInputs {
                 size: cur.size, parent_size: scroll_basis, scale,
             });
-            csize = content;
-            if let Some(Variant::Vector2(p)) = d.prop(cur_ref, "CanvasPosition") {
-                cpos[0] -= p.x.clamp(0.0, (canvas[0] - window[0]).max(0.0));
-                cpos[1] -= p.y.clamp(0.0, (canvas[1] - window[1]).max(0.0));
+            let scroll = match d.prop(cur_ref, "CanvasPosition") {
+                Some(Variant::Vector2(p)) => [p.x, p.y],
+                _ => [0.0; 2],
+            };
+            let pad = |key| match parent_layout.padding.and_then(|p| crate::gui::eff_prop(d, p, key)) {
+                Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
+                _ => [0.0; 2],
+            };
+            for (i, (start, end)) in [("PaddingLeft", "PaddingRight"), ("PaddingTop", "PaddingBottom")].into_iter().enumerate() {
+                let offset = scroll[i].clamp(0.0, (geom.canvas[i] - geom.window[i]).max(0.0));
+                let (shift, length) = crate::gui::canvas_axis(local_size[i], geom.content[i], geom.local_inset[i],
+                    offset, scale, 1.0, pad(start), pad(end));
+                cpos[i] += shift;
+                basis[i] = length;
+                csize[i] = length * scale;
             }
-        }
-        if let Some(pad) = parent_layout.padding {
+        } else if let Some(pad) = parent_layout.padding {
             let u = |name: &str| match crate::gui::eff_prop(d, pad, name) {
                 Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
                 _ => [0.0, 0.0],
@@ -6966,6 +7358,7 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
             );
             cpos = [x1.min(x2), y1.min(y2)];
             csize = [(x2 - x1).abs(), (y2 - y1).abs()];
+            basis = csize.map(|v| v / scale);
         }
         let placed = if d.dom.get_by_ref(x).is_some_and(|i| i.parent() == cur_ref) {
             parent_layout.resolve(d, cur_ref, csize, scale);
@@ -6997,11 +7390,12 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
         let s = u2("Size");
         let p = u2("Position");
         let (sw, sh) = match rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, x, "SizeConstraint")) {
-            Some(1) => (csize[0], csize[0]),
-            Some(2) => (csize[1], csize[1]),
-            _ => (csize[0], csize[1]),
+            Some(1) => (basis[0], basis[0]),
+            Some(2) => (basis[1], basis[1]),
+            _ => (basis[0], basis[1]),
         };
-        let mut size = [s[0] * sw + s[1] * scale, s[2] * sh + s[3] * scale];
+        let unscaled = [s[0] * sw + s[1], s[2] * sh + s[3]];
+        let mut size = unscaled.map(|v| v * scale);
         if let Some(c) = child_of(x, "UISizeConstraint") {
             let v = |n: &str, dflt: f32| match crate::gui::eff_prop(d, c, n) {
                 Some(Variant::Vector2(v)) => [v.x, v.y],
@@ -7046,10 +7440,12 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
             }
         }
         // (negative sizes are reported as they are, as in Studio)
+        local_size = if size == unscaled.map(|v| v * scale) { unscaled } else { size.map(|v| v / scale) };
         size = [size[0] * own, size[1] * own];
         let anchor = crate::gui::anchor_point(d, x);
         let (left, top) = if let Some((slot, grid)) = placed {
             size = [slot.width(), slot.height()];
+            local_size = size.map(|v| v / (scale * own));
             if grid && auto != 0 {
                 if let Some(rec) = rec.as_deref_mut() {
                     rec.deps.push((x, drawn(x), w.layout_dirty.contains(&x)));
@@ -7059,18 +7455,31 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
                 size = crate::gui::grow_axes(d, x, size, scale, auto, size[0]);
             }
             (cpos[0] + slot.left(), cpos[1] + slot.top())
+        } else if top_detached_gui == Some(k) {
+            if let Some(&[kx, ky, kax, kay]) = w.kept_gui_pos.get(&x) {
+                (kx - kax * size[0], ky - kay * size[1])
+            } else {
+                (0.0, 0.0)
+            }
         } else {
             (
-                cpos[0] + p[0] * csize[0] + p[1] * scale - anchor[0] * size[0],
-                cpos[1] + p[2] * csize[1] + p[3] * scale - anchor[1] * size[1],
+                cpos[0] + (p[0] * basis[0] + p[1]) * scale - (anchor[0] * local_size[0]) * (scale * own),
+                cpos[1] + (p[2] * basis[1] + p[3]) * scale - (anchor[1] * local_size[1]) * (scale * own),
             )
         };
-        // Its centre, unturned, then turned about the parent's centre.
         let (cx, cy) = (left + size[0] * 0.5, top + size[1] * 0.5);
-        let (pcx, pcy) = (cur.pos[0] + cur.size[0] * 0.5, cur.pos[1] + cur.size[1] * 0.5);
-        let (sn, cs) = cur.rot.to_radians().sin_cos();
-        let (dx, dy) = (cx - pcx, cy - pcy);
-        let (tx, ty) = (pcx + cs * dx - sn * dy, pcy + sn * dx + cs * dy);
+        let (tx, ty) = if cur.rot == 0.0 {
+            (cx, cy)
+        } else {
+            let (pcx, pcy) = (cur.pos[0] + cur.size[0] * 0.5, cur.pos[1] + cur.size[1] * 0.5);
+            // (double-precision trig: a quarter turn is exact, REE
+            // tools/parity/expected/server/gui_detached.txt "rotated frame |
+            // 5 1 @ 341 6")
+            let (sn, cs) = (cur.rot as f64).to_radians().sin_cos();
+            let (sn, cs) = (sn as f32, cs as f32);
+            let (dx, dy) = (cx - pcx, cy - pcy);
+            (pcx + cs * dx - sn * dy, pcy + sn * dx + cs * dy)
+        };
         // (a UIListLayout / UIGridLayout's child doesn't turn: gui_walk)
         let rot = if placed.is_some() { 0.0 } else { rustudio_render::scene::f32_of(crate::gui::eff_prop(d, x, "Rotation")).unwrap_or(0.0) };
         cur = AbsBox { pos: [tx - size[0] * 0.5, ty - size[1] * 0.5], size, rot: cur.rot + rot };
@@ -7543,7 +7952,7 @@ impl ReadLayout {
                 scroll: None,
             };
             let mut ui_scale = false;
-            for &r in d.dom.get_by_ref(parent).map_or(&[][..], |i| i.children()) {
+            let mut component = |r| {
                 match d.class_of(r).as_deref() {
                     Some("UIListLayout") => layout.list = true,
                     Some("UIGridLayout") => layout.grid = true,
@@ -7555,7 +7964,13 @@ impl ReadLayout {
                     }
                     _ => {}
                 }
+            };
+            for &r in d.dom.get_by_ref(parent).map_or(&[][..], |i| i.children()) {
+                component(r);
             }
+            crate::gui::with_style_modifiers(d, parent, |mods| {
+                for &r in mods { component(r); }
+            });
             layout
         })
     }
@@ -8089,16 +8504,29 @@ pub(crate) fn content_size(w: &World, r: Ref) -> [f32; 2] {
 }
 
 fn content_size_now(w: &mut World, r: Ref) -> [f32; 2] {
-    let (parent, _) = layout_parent_and_children(w.d(), r);
-    if !matches!(w.d().class_of(r).as_deref(), Some("UIListLayout" | "UIGridLayout"))
-        || parent.is_none()
-    {
+    if !matches!(w.d().class_of(r).as_deref(), Some("UIListLayout" | "UIGridLayout")) {
         return content_size(w, r);
+    }
+    match layout_box_now(w, r) {
+        Some(b) => b.size,
+        None => content_size(w, r),
+    }
+}
+
+/// A UIListLayout's or UIGridLayout's box as a script reads it now: the drawn
+/// one while its parent's layout is current, else laid out again from the
+/// document (`ReadLayout`). Its size is the AbsoluteContentSize; a grid's
+/// `canvas` and `window` are its AbsoluteCellCount and AbsoluteCellSize.
+/// None for a layout with no parent.
+pub(crate) fn layout_box_now(w: &mut World, r: Ref) -> Option<crate::gui::GuiBox> {
+    let (parent, _) = layout_parent_and_children(w.d(), r);
+    if parent.is_none() {
+        return None;
     }
     abs_scan(w);
     if !layout_needs_read(w, parent) {
-        if let Some(b) = drawn_box(w, r) {
-            return b.size;
+        if let Some(b) = w.input.gui_layout.get(&r) {
+            return Some(*b);
         }
     }
     let mut size = abs_now(w, parent).size;
@@ -8111,16 +8539,25 @@ fn content_size_now(w: &mut World, r: Ref) -> [f32; 2] {
     let padded = crate::gui::read_padding(d, parent, rect, scale);
     let slots = ReadLayout::entry(&mut w.read_layout, d, parent);
     slots.resolve(d, parent, [padded.width(), padded.height()], scale);
-    slots.extents.iter().find(|(lay, _)| *lay == r).map_or([0.0; 2], |(_, b)| b.size)
+    Some(slots.extents.iter().find(|(lay, _)| *lay == r).map_or_else(Default::default, |(_, b)| *b))
+}
+
+/// The screen a client's ScreenGuis lay out on: a play server has no window
+/// and lays out on 800 x 600 (Studio 0.747, REE gui_server); Studio's edit
+/// DataModel, on the server side too, lays out on its view.
+pub(crate) fn layout_screen(w: &World) -> [f32; 2] {
+    if w.side == Side::Server && w.mode != crate::runtime::RunMode::Edit {
+        [800.0, 600.0]
+    } else if w.input.view_size[0] > 0.0 {
+        w.input.view_size
+    } else {
+        [1265.0, 836.0]
+    }
 }
 
 fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
     let d = w.d();
-    let screen = if w.input.view_size[0] > 0.0 {
-        w.input.view_size
-    } else {
-        [1265.0, 836.0]
-    };
+    let screen = layout_screen(w);
     let Some(i) = d.dom.get_by_ref(r) else {
         return ([0.0; 2], screen);
     };
@@ -8132,12 +8569,30 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
     if depth > 64 || !doc::is_a(&i.class, "GuiObject") {
         // The GUI's own canvas: a ScreenGui below the top bar inset (unless it
         // ignores it), a SurfaceGui its CanvasSize.
-        // (no top bar in the edit DataModel: a ScreenGui there, in CoreGui
-        // or StarterGui, is the whole view: )
-        let inset = if w.mode == crate::runtime::RunMode::Edit { 0.0 } else { mech::GUI_TOP_INSET };
+        // (no top bar in the edit DataModel, a ScreenGui there, in CoreGui or
+        // StarterGui, is the whole view; nor on a server or a client with no
+        // window: `World::gui_inset`)
+        let inset = if w.side == Side::Server { 0.0 } else { w.gui_inset() };
         // A plugin's dock widget: its panel's content, 0 x 0 while closed.
         if doc::is_a(&i.class, "PluginGui") {
             return ([0.0, 0.0], w.input.gui_layout.get(&r).filter(|_| matches!(d.prop(r, "Enabled"), Some(Variant::Bool(true)))).map_or([0.0, 0.0], |b| b.size));
+        }
+        // A ScreenGui no player sees (outside every PlayerGui and CoreGui, or
+        // any on a server) lays out on a bare 800 x 600 screen with no inset
+        // (Studio 0.747: REE gui_server, gui_layout "loose", path2d).
+        if i.class == "ScreenGui" && w.mode != crate::runtime::RunMode::Edit {
+            let mut shown = false;
+            let mut cur = i.parent();
+            while let Some(p) = d.dom.get_by_ref(cur) {
+                if matches!(p.class.as_str(), "PlayerGui" | "CoreGui") {
+                    shown = true;
+                    break;
+                }
+                cur = p.parent();
+            }
+            if w.side == Side::Server || !shown {
+                return ([0.0, 0.0], [800.0, 600.0]);
+            }
         }
         return match i.class.as_str() {
             // None on a device with a notch: the whole screen, under it
@@ -8160,6 +8615,9 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
                 Some(Variant::Vector2(v)) => ([0.0, 0.0], [v.x, v.y]),
                 _ => ([0.0, 0.0], [800.0, 600.0]),
             },
+            // A server has no camera to project one with: 0 x 0 (REE server
+            // gui_server "billboard 0 0 @ 0 0 frame 30 30 @ 3 4").
+            "BillboardGui" if super::server_gui::on_demand(w) && !w.input.gui_layout.contains_key(&r) => ([0.0; 2], [0.0; 2]),
             // A BillboardGui's canvas comes from its drawn camera projection
             // once rendered; before first draw, use pixel Size or screen.
             "BillboardGui" => {
@@ -8267,8 +8725,7 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
             "VREnabled"
             | "AccelerometerEnabled"
             | "GyroscopeEnabled"
-            | "OnScreenKeyboardVisible"
-            | "ModalEnabled",
+            | "OnScreenKeyboardVisible",
         ) => b(false),
         ("UserInputService", "PreferredInput") => {
             Ok(Some(enum_item(lua, "PreferredInput", flags()?.preferred.enum_name())?))
@@ -8326,7 +8783,7 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
                 .dom
                 .get_by_ref(r)
                 .is_some_and(|i| i.properties.contains_key(&ustr("ExtentsMax")));
-            let size = if has { (ext("ExtentsMax") - ext("ExtentsMin") + Vec3::ONE).max(Vec3::ZERO) } else { Vec3::ZERO };
+            let size = if has { (ext("ExtentsMax") - ext("ExtentsMin") + Vec3::ONE).max(Vec3::ZERO) } else { Vec3::ONE };
             drop(w);
             Ok(Some(vec3_value(lua, size)?))
         }
@@ -8386,7 +8843,7 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
             let w = world(lua)?;
             let d = w.d();
             let v = |k: &str| rustudio_render::scene::vec3_of(d.prop(r, k)).filter(|v| v.max_element() > 0.0);
-            let s = v("MeshSize").or_else(|| v("InitialSize")).or_else(|| v("Size")).unwrap_or(Vec3::ZERO);
+            let s = v("MeshSize").or_else(|| v("InitialSize")).unwrap_or(Vec3::ZERO);
             drop(d);
             drop(w);
             Ok(Some(vec3_value(lua, s)?))
@@ -8447,12 +8904,15 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
             let ws = world(lua)?.d().workspace();
             ws.map(|ws| inst_value(lua, ws)).transpose()
         }
+        ("Workspace", "DistributedGameTime") => {
+            Ok(Some(Value::Number(world(lua)?.distributed_game_time)))
+        }
         ("Humanoid", "CameraOffset") => stored_or(lua, r, key, |l| {
             Ok(LVector3(Vec3::ZERO).into_value())
         }),
         ("Humanoid", "SeatPart") => stored_or(lua, r, key, |_| Ok(Value::Nil)),
         ("Humanoid", "FloorMaterial") => {
-            stored_or(lua, r, key, |l| enum_item(l, "Material", "Plastic"))
+            stored_or(lua, r, key, |l| enum_item(l, "Material", "Air"))
         }
         ("Humanoid", "EvaluateStateMachine") => {
             stored_or(lua, r, key, |_| Ok(Value::Boolean(true)))
@@ -8501,6 +8961,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 // (what the script saw: a later layout that differs fires Changed)
                 w.abs_seen.insert(r, b);
             }
+            super::server_gui::note_read(&mut w, r);
             b
         };
         return Ok(Some(match key {
@@ -8530,6 +8991,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         let size = {
             let mut w = world(lua)?;
             let size = content_size_now(&mut w, r);
+            super::server_gui::note_read(&mut w, r);
             // (what the script saw: a later layout that differs fires Changed)
             w.abs_seen.insert(r, AbsBox { pos: [0.0; 2], size, rot: 0.0 });
             size
@@ -8567,7 +9029,11 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     if key == "TextBounds" && matches!(class, "TextLabel" | "TextButton" | "TextBox") {
         let t = {
             let mut w = world(lua)?;
-            let t = text_bounds_read(&mut w, r);
+            // A play server lays text out unmeasured: (0, 0) (Studio 0.747,
+            // REE gui_server, style_values, text_fit's --server note); the
+            // edit DataModel measures it.
+            let t = if w.side == Side::Server && w.mode != crate::runtime::RunMode::Edit { [0.0; 2] } else { text_bounds_read(&mut w, r) };
+            super::server_gui::note_read(&mut w, r);
             // (what the script saw: a later layout that differs fires Changed)
             if w.text_listening.contains(&r) {
                 w.text_seen.insert(r, t);
@@ -8621,6 +9087,10 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }
     if doc::is_a(class, "Mouse") {
         let inp = world(lua)?.input.clone();
+        // A client with no window has no ray from a renderer: the mouse
+        // looks down the current camera's centre (REE mouse_index).
+        let windowless = world(lua)?.windowless_client();
+        let mouse_ray = if windowless { camera_centre_ray(lua).unwrap_or(inp.mouse_ray) } else { inp.mouse_ray };
         let target_filter = world(lua).ok().and_then(|w| match w.d().prop(r, "TargetFilter") {
             Some(Variant::Ref(tf)) if tf.is_some() && w.d().exists(tf) => Some(tf),
             _ => None,
@@ -8635,9 +9105,15 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             let true_up = right.cross(f).normalize_or_zero();
             glam::Mat3::from_cols(right, true_up, -f)
         };
-        let rot = ray_rot(inp.mouse_ray.1);
-        let (mouse_target, mouse_hit_pos) = if matches!(key, "Hit" | "hit" | "Target" | "target" | "TargetSurface")
-            && inp.mouse_ray.1.length_squared() > 0.25
+        let rot = ray_rot(mouse_ray.1);
+        let wants_hit = matches!(key, "Hit" | "hit" | "Target" | "target" | "TargetSurface");
+        let (mouse_target, mouse_hit_pos) = if wants_hit && windowless {
+            match mouse_index_cast(lua, mouse_ray.0, mouse_ray.1.normalize_or_zero() * 10000.0, target_filter)? {
+                Some((part, pt)) => (Some(part), Some(pt)),
+                None => (None, None),
+            }
+        } else if wants_hit
+            && mouse_ray.1.length_squared() > 0.25
             && (target_filter.is_some() || inp.mouse_target.is_none())
         {
             let filter = Filter {
@@ -8645,7 +9121,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 ignore_water: true,
                 ..Filter::none()
             };
-            match cast(lua, inp.mouse_ray.0, inp.mouse_ray.1 * 10000.0, &filter)? {
+            match cast(lua, mouse_ray.0, mouse_ray.1 * 10000.0, &filter)? {
                 Some((part, pt, _, _)) => (Some(part), Some(pt)),
                 None => (None, None),
             }
@@ -8653,7 +9129,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             (inp.mouse_target, inp.mouse_hit.map(|h| h.pos))
         };
         let hit = Xform {
-            pos: mouse_hit_pos.unwrap_or_else(|| inp.mouse_ray.0 + inp.mouse_ray.1 * 10000.0),
+            pos: mouse_hit_pos.unwrap_or_else(|| mouse_ray.0 + mouse_ray.1 * 10000.0),
             rot,
         };
         return Ok(Some(match key {
@@ -8678,7 +9154,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                         "Front"
                     })
                 });
-                enum_item(lua, "NormalId", face.unwrap_or("Top"))?
+                // (none: NormalId's first item, REE mouse_index "target
+                // across, new false Enum.NormalId.Right")
+                enum_item(lua, "NormalId", face.unwrap_or("Right"))?
             }
             "Target" | "target" => match mouse_target {
                 Some(t) => inst_value(lua, t)?,
@@ -8687,13 +9165,13 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             "Origin" => cframe_value(
                 lua,
                 Xform {
-                    pos: inp.mouse_ray.0,
+                    pos: mouse_ray.0,
                     rot,
                 },
             )?,
             "UnitRay" => Value::UserData(lua.create_userdata(crate::ltypes::LRay {
-                origin: inp.mouse_ray.0,
-                direction: inp.mouse_ray.1.normalize_or_zero(),
+                origin: mouse_ray.0,
+                direction: mouse_ray.1.normalize_or_zero(),
             })?),
             "X" => Value::Number(inp.mouse_xy[0] as f64),
             "Y" => Value::Number(inp.mouse_xy[1] as f64),
@@ -8735,7 +9213,12 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             "MembershipType" => {
                 return stored_or(lua, r, key, |l| enum_item(l, "MembershipType", "None"))
             }
-            "LocaleId" => Some(Value::String(lua.create_string("en-us")?)),
+            // (none on a client with no window: REE tools/parity/expected/
+            // localization_lookup.txt, a headless client, "Player.LocaleId ok \"\"")
+            "LocaleId" => {
+                let locale = if world(lua)?.windowless_client() { "" } else { "en-us" };
+                Some(Value::String(lua.create_string(locale)?))
+            }
             "PartyId" => Some(Value::String(lua.create_string("")?)),
             "CanLoadCharacterAppearance" => {
                 return stored_or(lua, r, key, |_| Ok(Value::Boolean(true)))
@@ -8962,20 +9445,67 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         return Ok(true);
     }
     if key == "CollisionGroup" && doc::is_a(class, "BasePart") {
-        let s = match value {
-            Value::String(s) => s.to_str()?.to_string(),
-            _ => return Err(rt_err("Unable to assign property CollisionGroup. string expected")),
+        let s: Vec<u8> = match value {
+            Value::String(s) => s.as_bytes().to_vec(),
+            Value::Number(_) | Value::Integer(_) => super::cast_text(lua, value)?.into_bytes(),
+            other => {
+                return Err(rt_err(format!(
+                    "Unable to assign property CollisionGroup. string expected, got {}",
+                    crate::cmeta::type_name(other)
+                )));
+            }
         };
-        let old_id = crate::runtime::domains::world::groups::part_collision_group_id(lua, r)?;
-        store_prop(lua, r, "CollisionGroup", Variant::String(s))?;
-        let new_id = crate::runtime::domains::world::groups::part_collision_group_id(lua, r)?;
-        let mut w = world(lua)?;
-        w.fire(r, "Changed", vec![Value::String(lua.create_string("CollisionGroup")?)]);
-        w.fire(r, "Changed:CollisionGroup", vec![]);
-        if old_id != new_id {
-            w.fire(r, "Changed", vec![Value::String(lua.create_string("CollisionGroupId")?)]);
-            w.fire(r, "Changed:CollisionGroupId", vec![]);
+        // Studio keeps even an unregistered name when assigned an empty
+        // string; the same name again changes nothing (REE
+        // collision_group_args "changed-empty", "changed-same", "placed-same
+        // ok ArgLate 11"). A new name in the DataModel works its id out.
+        if s.is_empty() {
+            return Ok(true);
         }
+        let s = crate::runtime::domains::world::groups::name_value(&s);
+        if world(lua)?.d().prop(r, "CollisionGroup").as_ref() == Some(&s) {
+            return Ok(true);
+        }
+        store_prop(lua, r, "CollisionGroup", s)?;
+        crate::runtime::domains::world::groups::name_written(lua, r)?;
+        return Ok(true);
+    }
+    // (its parts take their ids from the other registry, quietly)
+    if key == "UseWorkspaceCollisionGroups" && class == "WorldModel" {
+        let Value::Boolean(b) = value else {
+            return Err(rt_err(format!(
+                "Unable to assign property UseWorkspaceCollisionGroups. bool expected, got {}",
+                crate::cmeta::type_name(value)
+            )));
+        };
+        if matches!(world(lua)?.d().prop(r, "UseWorkspaceCollisionGroups"), Some(Variant::Bool(old)) if old == *b) {
+            return Ok(true);
+        }
+        store_prop(lua, r, "UseWorkspaceCollisionGroups", Variant::Bool(*b))?;
+        crate::runtime::domains::world::groups::use_workspace_changed(lua, r)?;
+        return Ok(true);
+    }
+    if key == "DistributedGameTime" && class == "Workspace" {
+        let n = match value {
+            Value::Number(n) => *n,
+            Value::Integer(n) => *n as f64,
+            Value::String(s) => s
+                .to_str()
+                .ok()
+                .and_then(|t| t.trim().parse::<f64>().ok())
+                .unwrap_or(0.0),
+            Value::Boolean(_) => 0.0,
+            other => {
+                return Err(rt_err(format!(
+                    "Unable to assign property DistributedGameTime. number expected, got {}",
+                    crate::cmeta::type_name(other)
+                )));
+            }
+        };
+        let mut w = world(lua)?;
+        w.distributed_game_time = n;
+        w.fire(r, "Changed", vec![Value::String(lua.create_string("DistributedGameTime")?)]);
+        w.fire(r, "Changed:DistributedGameTime", vec![]);
         return Ok(true);
     }
     match (class, key) {
@@ -9028,34 +9558,33 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     value.type_name()
                 )));
             };
-            let t = if t.is_finite() { t.max(0.0) } else { 0.0 };
+            // (a NaN is ignored: REE sound_transport "tp write nan reads 1.9999")
+            if t.is_nan() {
+                return Ok(true);
+            }
             let mut w = world(lua)?;
             let old = if w.mode == RunMode::Edit { sound_set_time(&w, r) } else { sound_time(&w, r) };
             w.input.sound_pos.insert(r, t);
             if w.mode != RunMode::Edit && (w.input.sound_playing.contains(&r) || w.input.sound_paused.contains(&r)) {
-                w.requests.sound_seeks.push((r, t));
+                if let Some(last) = w.requests.sound_seeks.last_mut().filter(|e| e.0 == r) {
+                    last.1 = t.max(0.0);
+                } else {
+                    w.requests.sound_seeks.push((r, t.max(0.0)));
+                }
             }
             if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
                 i.properties.insert(ustr("TimePosition"), Variant::Float64(t));
             }
-            w.dm().mark_prop(r, ustr("TimePosition"));
-            w.record(RepOp::Prop(r, "TimePosition".into()));
             if old != t {
+                w.dm().mark_prop(r, ustr("TimePosition"));
+                w.record(RepOp::Prop(r, "TimePosition".into()));
                 let name = Value::String(lua.create_string("TimePosition")?);
                 w.fire(r, "Changed", vec![name]);
                 w.fire(r, "Changed:TimePosition", vec![]);
             }
             Ok(true)
         }
-        ("Humanoid", "PlatformStand") => {
-            // Humanoid.PlatformStanding(active) when it changes (Roblox).
-            let on = matches!(value, Value::Boolean(true));
-            let was = matches!(world(lua)?.d().prop(r, "PlatformStand"), Some(Variant::Bool(true)));
-            if on != was {
-                world(lua)?.fire(r, "PlatformStanding", vec![Value::Boolean(on)]);
-            }
-            Ok(false)
-        }
+        ("Humanoid", "PlatformStand") => Ok(false),
         ("Humanoid", "Jump") if matches!(value, Value::Boolean(true)) => {
             world(lua)?.requests.jumps.push(r);
             Ok(false)
@@ -9167,14 +9696,24 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     }
                     None => Err(rt_err(format!(
                         "Unable to assign property {key}. BasePart expected, got {}",
-                        value.type_name()
+                        crate::cmeta::type_name(value)
                     ))),
                 },
             }
         }
         ("Humanoid", "WalkToPoint") => {
-            if let Some(p) = opt_ud::<LVector3>(value) {
-                world(lua)?.requests.move_to.push((r, p.0));
+            let Some(p) = opt_ud::<LVector3>(value) else { return Ok(false) };
+            // The point it already holds (the origin when never set) changes
+            // nothing and starts no walk (REE tools/parity/expected/humanoid_move_to.txt:
+            // "WalkToPoint the same").
+            let held = rustudio_render::scene::vec3_of(world(lua)?.d().prop(r, "WalkToPoint")).unwrap_or(Vec3::ZERO);
+            if held == p.0 {
+                return Ok(true);
+            }
+            {
+                let mut w = world(lua)?;
+                w.requests.move_to.push((r, p.0));
+                w.walking.insert(r);
             }
             Ok(false)
         }
@@ -9210,17 +9749,12 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             }
             Ok(false)
         }
+        // (an int, as the engine converts it, clamped: REE tools/parity/
+        // expected/coercion.txt "TextLabel.TextSize 2 1 … 1e20 1", "five" 1)
         ("TextLabel" | "TextButton" | "TextBox", "TextSize") => {
-            if let Some(v) = num(value) {
-                let clamped = if !v.is_finite() {
-                    if v.is_sign_positive() { 100.0 } else { 1.0 }
-                } else {
-                    (v.trunc() as i32).clamp(1, 100) as f32
-                };
-                store_prop(lua, r, key, Variant::Float32(clamped))?;
-                return Ok(true);
-            }
-            Ok(false)
+            let size = crate::runtime::roblox_i32(crate::runtime::prop_number(value)).clamp(1, 100);
+            store_prop(lua, r, key, Variant::Float32(size as f32))?;
+            Ok(true)
         }
         ("ScrollingFrame", "ScrollBarThickness") => {
             if let Some(v) = num(value) {
@@ -9274,24 +9808,14 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             Ok(false)
         }
         (_, "BorderSizePixel") if doc::is_a(class, "GuiObject") => {
-            if let Some(v) = num(value) {
-                let clamped = if !v.is_finite() {
-                    if v.is_sign_positive() { 100 } else { 0 }
-                } else {
-                    (v.trunc() as i32).clamp(0, 100)
-                };
-                store_prop(lua, r, key, Variant::Int32(clamped))?;
-                return Ok(true);
-            }
-            Ok(false)
+            let size = crate::runtime::roblox_i32(crate::runtime::prop_number(value)).clamp(0, 100);
+            store_prop(lua, r, key, Variant::Int32(size))?;
+            Ok(true)
         }
-        (_, "ZIndex") if doc::is_a(class, "GuiObject") => {
-            if let Some(v) = num(value) {
-                let z = if !v.is_finite() { 0 } else { v.trunc() as i32 };
-                store_prop(lua, r, key, Variant::Int32(z))?;
-                return Ok(true);
-            }
-            Ok(false)
+        // (Path2D's too: REE tools/parity/expected/path2d.txt "zindex 2 -5 2 3")
+        (_, "ZIndex") if doc::is_a(class, "GuiObject") || class == "Path2D" => {
+            store_prop(lua, r, key, Variant::Int32(crate::runtime::roblox_i32(crate::runtime::prop_number(value))))?;
+            Ok(true)
         }
         (_, "Localize") if doc::is_a(class, "GuiBase2d") => {
             let b = match value {
@@ -9494,15 +10018,36 @@ pub(crate) fn cast_bytes_param(lua: &Lua, value: &Value, arg_idx: usize, warn_no
             let Some((src, line)) = info else { break };
             if line > 0 && !src.is_empty() && src != "[C]" {
                 let clean = src.strip_prefix('@').or_else(|| src.strip_prefix('=')).unwrap_or(&src);
+                // (an engine chunk is no script frame: REE logservice_methods
+                // "argument #1 expects a string ... Script '<probe>', Line @192")
+                if clean.starts_with("rustudio.") {
+                    continue;
+                }
                 frames.push(format!("    Script '{clean}', Line {line}"));
             }
         }
-        if !frames.is_empty() {
-            msg.push_str("\nStack Begin\n");
-            msg.push_str(&frames.join("\n"));
-            msg.push_str("\nStack End");
+        let mut w = world(lua)?;
+        if w.mode == RunMode::Edit {
+            // (an edit session logs the trace as MessageInfo lines of their
+            // own: REE logservice_edit "argument-warning ... out(MessageInfo:
+            // Stack Begin),out(MessageInfo:Script '<probe>', Line @210)")
+            w.output.push((rustudio_core::log::Level::Warn, msg));
+            if !frames.is_empty() {
+                let mark = crate::runtime::STACK_MARK;
+                w.output.push((rustudio_core::log::Level::Info, format!("{mark}Stack Begin")));
+                for f in &frames {
+                    w.output.push((rustudio_core::log::Level::Info, format!("{mark}{}", f.trim_start())));
+                }
+                w.output.push((rustudio_core::log::Level::Info, format!("{mark}Stack End")));
+            }
+        } else {
+            if !frames.is_empty() {
+                msg.push_str("\n    Stack Begin\n");
+                msg.push_str(&frames.join("\n"));
+                msg.push_str("\n    Stack End");
+            }
+            w.output.push((rustudio_core::log::Level::Warn, msg));
         }
-        world(lua)?.output.push((rustudio_core::log::Level::Warn, msg));
     }
     Ok(match value {
         Value::Boolean(b) => b.to_string().into_bytes(),
@@ -9710,10 +10255,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             world(lua)?.shutdown_requested = true;
             none()
         }
-        "MakeJoints" => {
-            domains::world::part::make_surface_joints(lua, this)?;
-            none()
-        }
+        // (surfaces no longer join parts: a playing session's MakeJoints
+        // makes none, REE part_methods "make weld true  0  root A")
+        "MakeJoints" => none(),
         "SetNetworkOwner"
         | "SetNetworkOwnershipAuto"
         | "ApplyAngularImpulse"
@@ -10156,7 +10700,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let origin = cast_vec3(&arg(args, 1), 1)?;
             let filter = match params {
                 Some(ref p) => params_filter_groups(lua, p),
-                None => Filter::none(),
+                None => default_params_filter(lua),
             };
             match cast_in(lua, this, origin, dir, &filter)? {
                 Some(hit) => one(raycast_result(lua, hit)?),
@@ -10310,11 +10854,21 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     if !xform_is_finite(&cf) {
                         return Err(rt_err("Invalid CFrame. Must contain finite values."));
                     }
-                    let h = side.abs() * 0.5;
+                    // Negative sides in Blockcast make the box flat along that axis and shift
+                    // its centre by half the negative side along that axis (Studio 0.747).
+                    let mut pos = cf.pos;
                     let r = cf.rot;
+                    let axes = [r.x_axis, r.y_axis, r.z_axis];
+                    for i in 0..3 {
+                        if side[i] < 0.0 {
+                            pos += axes[i] * (side[i] * 0.5);
+                        }
+                    }
+                    let pos_side = side.max(Vec3::ZERO);
+                    let h = pos_side * 0.5;
                     let ext = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
-                    probe = Some((rustudio_physics::query_shapes::BOX, side, r));
-                    (cf.pos, ext, dir, params, !dir_ok, None)
+                    probe = Some((rustudio_physics::query_shapes::BOX, pos_side, r));
+                    (pos, ext, dir, params, !dir_ok, None)
                 }
                 _ => {
                     let size_ov = match arg(args, 5) {
@@ -10387,7 +10941,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             }
             let mut filter = match params {
                 Some(ref p) => params_filter_groups(lua, p),
-                None => Filter::none(),
+                None => default_params_filter(lua),
             };
             if let Some(p) = self_part {
                 if !filter.include {
@@ -10635,7 +11189,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 list,
                 include: name == "FindPartOnRayWithWhitelist",
                 ignore_water,
-                ..Filter::none()
+                ..default_params_filter(lua)
             };
             match cast_in(lua, this, origin, dir, &filter)? {
                 Some((r, p, n, _)) => {
@@ -10693,12 +11247,18 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             if !xform_is_finite(&cf) {
                 return one(Value::Table(lua.create_table()?));
             }
-            // Clamp negative, NaN, or oversized extents to [0, 10000] per axis.
-            let clamp_axis = |x: f32| if !x.is_finite() || x < 0.0 { 0.0 } else { x.min(10000.0) };
+            // A NaN or negative extent is none; a large or infinite one
+            // reaches as far as the query's world box, clamped to its centre
+            // +- QUERY_CLAMP on each axis (REE query_finite: an infinite
+            // size finds every part in its slab; grid_limits: a 20,000-stud
+            // box finds parts 7,500 studs out). Four times the clamp covers
+            // the clamped box from any rotation.
+            let reach = 4.0 * crate::spatial_grid::QUERY_CLAMP;
+            let clamp_axis = |x: f32| if x.is_nan() || x < 0.0 { 0.0 } else { x.min(reach) };
             let clamped = Vec3::new(clamp_axis(size.x), clamp_axis(size.y), clamp_axis(size.z));
             let filter = match params {
                 Some(ref p) => params_filter_groups(lua, p),
-                None => Filter::none(),
+                None => default_params_filter(lua),
             };
             let parts = overlap_in(
                 lua,
@@ -10717,10 +11277,12 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             if !c.is_finite() {
                 return one(Value::Table(lua.create_table()?));
             }
-            let r = if r.is_nan() || r < 0.0 { 0.0 } else { r.min(5000.0) };
+            // (a radius alike: REE grid_limits "clamp, radius 10000")
+            let reach = 4.0 * crate::spatial_grid::QUERY_CLAMP;
+            let r = if r.is_nan() || r < 0.0 { 0.0 } else { r.min(reach) };
             let filter = match params {
                 Some(ref p) => params_filter_groups(lua, p),
-                None => Filter::none(),
+                None => default_params_filter(lua),
             };
             let parts = overlap_in(
                 lua,
@@ -10809,10 +11371,16 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 cvx: 0,
                 initial: Vec3::ONE,
             };
-            let (lo, hi) = QueryGrid::filed_box(&probe_part).unwrap_or_else(|| part_aabb(&probe_part));
+            // The walk's box: the part's world box grown by 0.01 studs a side
+            // (REE grid_levels "query GetPartsInPart": 7.5 studs long walks
+            // from level 0, 8 from level 1).
+            let (lo, hi) = {
+                let (lo, hi) = part_aabb(&probe_part);
+                (lo - Vec3::splat(0.01), hi + Vec3::splat(0.01))
+            };
             let params = arg(args, 2);
             let filter = match params {
-                Value::Nil => Filter::none(),
+                Value::Nil => default_params_filter(lua),
                 _ => params_filter_groups(lua, &params),
             };
             let max = filter.max_parts;
@@ -10944,13 +11512,22 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             }
             one(Value::Table(list(lua, parts)?))
         }
+        // (on the game clock, with the script time spent so far that game
+        // time has not taken in: a frame's work moves it on, as a real
+        // engine's clock runs during it; REE long_frame_clocks "the work and
+        // the wait on the clock true")
         "GetServerTimeNow" => one(Value::Number(
-            crate::runtime::fixed_epoch_time(lua).unwrap_or_else(rustudio_core::sim_clock::epoch_secs),
+            crate::runtime::fixed_epoch_time(lua).unwrap_or_else(rustudio_core::sim_clock::epoch_secs)
+                + crate::runtime::game_clock_spent(),
         )),
         "GetRealPhysicsFPS" => one(Value::Number(rustudio_physics::physics::step_rate().0 as f64)),
         "MoveTo" => {
             let target = vec3_arg(args, 1, "MoveTo")?;
-            world(lua)?.requests.move_to.push((this, target));
+            {
+                let mut w = world(lua)?;
+                w.requests.move_to.push((this, target));
+                w.walking.insert(this);
+            }
             none()
         }
         // Studio 0.744 (Studio, client script): the tool is in the character
@@ -10959,13 +11536,24 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         // the rest (grip, server copy, events) from the request.
         "EquipTool" => {
             let tool = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("EquipTool: Tool expected"))?;
-            equip_now(lua, this, Some(tool))?;
-            world(lua)?.requests.equip.push((this, Some(tool)));
+            // (a Play client's EquipTool of a tool in the Workspace moves
+            // nothing itself: its server equips a dropped one and the client
+            // takes that move; one an NPC holds stays. REE services/tools.rs
+            // "A client's own tools")
+            let leaves_it = {
+                let w = world(lua)?;
+                let d = w.d();
+                w.side == Side::Client && w.has_peer && d.workspace().is_some_and(|ws| d.is_ancestor(ws, tool))
+            };
+            if !leaves_it {
+                equip_now(lua, this, Some(tool))?;
+            }
+            world(lua)?.requests.equip.push((this, Some(tool), false));
             none()
         }
         "UnequipTools" => {
             equip_now(lua, this, None)?;
-            world(lua)?.requests.equip.push((this, None));
+            world(lua)?.requests.equip.push((this, None, false));
             none()
         }
         "ChangeState" => {
@@ -10992,7 +11580,14 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             world(lua)?.d().prop(this, "InternalCharacterAppearanceLoaded"),
             Some(Variant::Bool(true))
         ))),
-        "IsLoaded" => one(Value::Boolean(world(lua)?.loading_scripts.is_none())),
+        // A server's game is never loaded (REE tools/parity/expected/server/
+        // game_loaded.txt "start false", "ten frames false 0"); a client's
+        // once its first replication finished (finish_client_loading).
+        "IsLoaded" => {
+            let w = world(lua)?;
+            let server = w.side == Side::Server && w.mode != RunMode::Edit;
+            one(Value::Boolean(!server && w.loading_scripts.is_none()))
+        }
         "SetCoreGuiEnabled" | "GetCoreGuiEnabled" => {
             // Adapted from roblox-engine-emulator (services/mod.rs install_starter_debris):
             // SetCoreGuiEnabled casts enabled (arg 2) first, then CoreGuiType (arg 1).
@@ -11291,9 +11886,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         _ => one(Value::Boolean(tags_of(lua, this)?.iter().any(|t| *t == tag))),
                     };
                 }
-                // Non-Instance arg1: nil is a no-op; anything else coerces as Instance's tag arg #1.
+                // Non-Instance arg1: nil means argument 2 (tag) is missing; anything else coerces as Instance's tag arg #1.
                 if matches!(a1, Value::Nil) {
-                    return if name == "HasTag" { one(Value::Boolean(false)) } else { none() };
+                    if args.len() >= 3 {
+                        return match name {
+                            "HasTag" => one(Value::Boolean(false)),
+                            _ => none(),
+                        };
+                    }
+                    return Err(rt_err("Argument 2 missing or nil"));
                 }
                 let tag = cast_string_param(lua, &a1, 1, true)?;
                 return match name {
@@ -11349,10 +11950,18 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "GetPlayers" => {
             // Team:GetPlayers(): the players on its TeamColor, not Neutral
-            // [verified: matches Roblox].
+            // [verified: matches Roblox]. Errors when team is not a child of Teams.
             let found: Vec<Ref> = {
                 let w = world(lua)?;
                 let d = w.d();
+                let teams = d.find_child(d.dom.root_ref(), "Teams");
+                let in_teams = teams.is_some()
+                    && d.dom.get_by_ref(this).is_some_and(|i| Some(i.parent()) == teams);
+                if !in_teams {
+                    return Err(rt_err(
+                        "Team:GetPlayers() failed because team must be a child of the Teams service",
+                    ));
+                }
                 let players = d.find_child(d.dom.root_ref(), "Players");
                 players
                     .and_then(|p| d.dom.get_by_ref(p))
@@ -11409,10 +12018,12 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::String(lua.create_string(json_encode(lua, &arg(args, 1))?)?))
         }
         "JSONDecode" => {
-            let s = arg_str(args, 1, "string")?;
-            let j: serde_json::Value =
-                serde_json::from_str(&s).map_err(|_| rt_err("Can't parse JSON"))?;
-            one(from_json(lua, &j)?)
+            let a1 = arg(args, 1);
+            let bytes: Vec<u8> = match &a1 {
+                Value::String(s) => s.as_bytes().to_vec(),
+                _ => arg_str(args, 1, "string")?.into_bytes(),
+            };
+            one(json::json_decode(lua, &bytes)?)
         }
         "GenerateGUID" => {
             let g = guid();
@@ -11522,10 +12133,18 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 // Studio's call yields until the mesh is in.
                 .or_else(|| rustudio_core::assets::content_blocking(&content).ok().map(|b| b.to_vec()))
                 .and_then(|b| rustudio_core::mesh::parse(&b).ok());
+            // (a mesh that does not load is refused, before any part: Studio
+            // 0.747, content_ids "CreateMeshPartAsync RBXASSETID://4848 false"
+            // with "Failed to load mesh asset.")
+            if editable_src.is_none() && parsed_mesh.is_none() && !on_insert {
+                return Err(rt_err(format!("Failed to load mesh asset. {content}")));
+            }
+            // (a flat mesh's thin axis is 0.001, as from an EditableMesh:
+            // Studio 0.747, data_model_content "mesh-part … Vector3(2 3 0.001)")
             let size = editable_size.unwrap_or_else(|| {
                 parsed_mesh
                     .as_ref()
-                    .map(|m| (m.max - m.min).max(Vec3::splat(0.05)))
+                    .map(|m| (m.max - m.min).max(Vec3::splat(0.001)))
                     .unwrap_or(Vec3::ONE)
             });
             // AssetService takes an options table (CollisionFidelity,
@@ -12239,15 +12858,20 @@ mod tests {
         assert_eq!(snapshots(&actual), snapshots(include_str!("../../../checks/gui-midscript/studio-edit.txt")));
     }
 
-    /// A Play client on a simulated device (Device Simulator), its view the
-    /// device's safe area.
-    fn device_client(id: &str, portrait: bool) -> Runtime {
+    /// A place with the local Player and its PlayerGui.
+    fn place_with_player() -> Document {
         let mut d = Document::new_place();
         let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
         let p = d.dom.insert(players, rbx_dom_weak::InstanceBuilder::new("Player").with_name("Local"));
         d.dom.insert(p, rbx_dom_weak::InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        d
+    }
+
+    /// A Play client on a simulated device (Device Simulator), its view the
+    /// device's safe area.
+    fn device_client(id: &str, portrait: bool) -> Runtime {
         let rt = Runtime::new().unwrap();
-        let mut w = World::new(d, RunMode::Play);
+        let mut w = World::new(place_with_player(), RunMode::Play);
         w.side = crate::runtime::Side::Client;
         rt.enter(w);
         rt.bind_globals().unwrap();
@@ -12311,14 +12935,17 @@ mod tests {
 
     #[test]
     fn screen_insets_follow_the_safe_area() {
-        // every number: Studio's Play, measurements "Per-device probe"
+        // every number: Studio's Play, measurements "Per-device probe". The
+        // ScreenGuis sit in the PlayerGui: one no player sees lays out on a
+        // bare 800 x 600 screen (REE tools/parity/expected/gui_layout.txt
+        // "loose ScreenGui ScreenGui 0 0 800 600").
         let rt = device_client("iphone_14", false);
         let probe = r#"
             local G = game:GetService("GuiService")
             local function gui(insets)
                 local g = Instance.new("ScreenGui")
                 g.ScreenInsets = insets
-                g.Parent = workspace
+                g.Parent = game:GetService("Players"):FindFirstChildOfClass("Player").PlayerGui
                 return g
             end
             local function box(g) return {g.AbsolutePosition.X, g.AbsolutePosition.Y, g.AbsoluteSize.X, g.AbsoluteSize.Y} end
@@ -12388,11 +13015,10 @@ mod tests {
 
     #[test]
     fn device_switch_fires_in_studios_order() {
-        let rt = Runtime::new().unwrap();
-        let mut w = World::new(Document::new_place(), RunMode::Play);
-        w.side = crate::runtime::Side::Client;
-        rt.enter(w);
-        rt.bind_globals().unwrap();
+        // (the ScreenGui sits in the PlayerGui: one no player sees keeps a
+        // bare 800 x 600 screen, REE tools/parity/expected/gui_layout.txt
+        // "loose ScreenGui ScreenGui 0 0 800 600")
+        let rt = device_client("hd_1080", false);
         set_device(&rt, None, false);
         let lua = &rt.lua;
         lua.load(r#"
@@ -12403,7 +13029,7 @@ mod tests {
             end
             workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function() table.insert(log, "ViewportSize") end)
             game:GetService("GuiService"):GetPropertyChangedSignal("TopbarInset"):Connect(function() table.insert(log, "TopbarInset") end)
-            local gui = Instance.new("ScreenGui", workspace)
+            local gui = Instance.new("ScreenGui", game:GetService("Players"):FindFirstChildOfClass("Player").PlayerGui)
             gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() table.insert(log, "AbsoluteSize") end)
             U.LastInputTypeChanged:Connect(function() lastInput += 1 end)
         "#).exec().unwrap();
@@ -12721,7 +13347,7 @@ mod tests {
         rt.dispatch();
         lua.load(r#"
             assert(#canvas_fires == 2, "expected 2 AbsoluteCanvasSize fires, got " .. #canvas_fires)
-            assert(canvas_fires[2].X == 243 and canvas_fires[2].Y == 302, tostring(canvas_fires[2]))
+            assert(canvas_fires[2].X == 234 and canvas_fires[2].Y == 302, tostring(canvas_fires[2]))
             assert(#win_fires == 2, "expected 2 AbsoluteWindowSize fires, got " .. #win_fires)
             -- ScrollBarThickness 8 + Studio's 1 px separator = 9 px gutter (243 - 9 = 234).
             assert(win_fires[2].X == 234 and win_fires[2].Y == 0, tostring(win_fires[2]))
@@ -12841,6 +13467,101 @@ mod tests {
         "#).exec().unwrap();
     }
 
+    /// Studio's edit DataModel is on the server side but has a view: its
+    /// ScreenGuis lay out on the view and measure their text. A play
+    /// server lays them out on 800 x 600 and measures none (REE
+    /// tools/parity/expected/server/gui_server.txt "StarterGui at once
+    /// screen 800 600", "bounds 0 0 false").
+    #[test]
+    fn only_a_play_server_lays_out_windowless() {
+        crate::gui::prime_text_measure();
+        let check = |mode: RunMode, want: &str| {
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(Document::new_place(), mode);
+            w.input.view_size = [1000.0, 700.0];
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            let got: String = rt.lua.load(r#"
+                local g = Instance.new("ScreenGui", game:GetService("StarterGui"))
+                local l = Instance.new("TextLabel", g)
+                l.Size = UDim2.fromScale(0.5, 0.5)
+                l.Text = "Hello"
+                local ts = game:GetService("TextService")
+                local p = Instance.new("GetTextBoundsParams")
+                p.Text = "Hello"
+                local ok, b = pcall(ts.GetTextBoundsAsync, ts, p)
+                local size = ts:GetTextSize("Hello", 18, Enum.Font.SourceSans, Vector2.new(1000, 1000))
+                return string.format("%d %d %s %s %s %s", g.AbsoluteSize.X, g.AbsoluteSize.Y, tostring(l.TextBounds.X > 0), tostring(l.TextFits),
+                    if ok then tostring(b.X > 0) else tostring(b), tostring(size.X > 0))
+            "#).eval().unwrap();
+            assert_eq!(got, want, "{mode:?}");
+        };
+        // (a plugin in Edit sizes its widgets by TextService: the Rojo
+        // plugin's notifications took no width when it refused)
+        check(RunMode::Edit, "1000 700 true true true true");
+        check(RunMode::Run, "800 600 false false Typesetting is not enabled in this DataModel false");
+    }
+
+    /// Runs `src` in a play-test World on `side` as a game script and as a
+    /// plugin, returning what each saw (`ok` or the error's message).
+    fn as_game_and_plugin(side: Side, src: &str) -> [String; 2] {
+        crate::gui::prime_text_measure();
+        [crate::runtime::security::GAME, crate::runtime::security::PLUGIN_IDENT].map(|id| {
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(Document::new_place(), RunMode::Play);
+            w.side = side;
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            crate::runtime::security::with_main_identity(&rt.lua, id, || {
+                let r: String = rt.lua.load(src).eval().unwrap();
+                r
+            })
+        })
+    }
+
+    /// A game script meets "RenderStepped event can only be used from local
+    /// scripts" on a play server (REE run_service_sides); a plugin Studio
+    /// loads into that DataModel connects (Moon Animator, RigEdit, Relight).
+    #[test]
+    fn a_plugin_connects_render_stepped_on_a_play_server() {
+        let got = as_game_and_plugin(Side::Server, r#"
+            local ok, e = pcall(function() game:GetService("RunService").RenderStepped:Connect(function() end) end)
+            return ok and "ok" or tostring(e)
+        "#);
+        assert!(got[0].contains("RenderStepped event can only be used from local scripts"), "{got:?}");
+        assert_eq!(got[1], "ok");
+    }
+
+    /// A game script on a client can't implement OnServerInvoke (REE
+    /// remote_wrong_side); a plugin in the client's DataModel can (Building
+    /// Tools' SyncAPI).
+    #[test]
+    fn a_plugin_implements_on_server_invoke_on_a_client() {
+        let got = as_game_and_plugin(Side::Client, r#"
+            local rf = Instance.new("RemoteFunction")
+            local ok, e = pcall(function() rf.OnServerInvoke = function() end end)
+            return ok and "ok" or tostring(e)
+        "#);
+        assert!(got[0].contains("OnServerInvoke can only be implemented on the server"), "{got:?}");
+        assert_eq!(got[1], "ok");
+    }
+
+    /// TextService refuses a play server's game scripts (REE text_bounds,
+    /// server) but measures for a plugin there (Rojo's notifications).
+    #[test]
+    fn a_plugin_measures_text_on_a_play_server() {
+        let got = as_game_and_plugin(Side::Server, r#"
+            local ts = game:GetService("TextService")
+            local p = Instance.new("GetTextBoundsParams")
+            p.Text = "Hello"
+            local ok, b = pcall(ts.GetTextBoundsAsync, ts, p)
+            local size = ts:GetTextSize("Hello", 18, Enum.Font.SourceSans, Vector2.new(1000, 1000))
+            return (if ok then tostring(b.X > 0) else tostring(b)) .. " " .. tostring(size.X > 0)
+        "#);
+        assert_eq!(got[0], "Typesetting is not enabled in this DataModel false");
+        assert_eq!(got[1], "true true");
+    }
+
     /// Box reads and TextBounds of undrawn objects are kept across frames
     /// (`abs_now`, `text_bounds_kept`): read again with nothing changed, or
     /// after a change elsewhere, they are not worked out again; a change on
@@ -12852,7 +13573,10 @@ mod tests {
     fn kept_box_reads_follow_what_they_depend_on() {
         crate::gui::prime_text_measure();
         let rt = Runtime::new().unwrap();
-        let mut w = World::new(Document::new_place(), RunMode::Play);
+        // (the ScreenGui sits in the PlayerGui: one no player sees lays out
+        // on a bare 800 x 600 screen, REE tools/parity/expected/gui_layout.txt
+        // "loose ScreenGui ScreenGui 0 0 800 600")
+        let mut w = World::new(place_with_player(), RunMode::Play);
         w.side = crate::runtime::Side::Client;
         w.input.view_size = [1000.0, 600.0];
         // (a host-numbered drawn layout, as Play hands over)
@@ -12881,7 +13605,7 @@ mod tests {
         };
         let worked_out = || ABS_WORKED_OUT.with(|n| n.replace(0));
         exec(r#"
-            screen = Instance.new("ScreenGui", workspace)
+            screen = Instance.new("ScreenGui", game:GetService("Players"):FindFirstChildOfClass("Player").PlayerGui)
             outer = Instance.new("Frame", screen)
             outer.Size = UDim2.new(0.5, 0, 0, 300)
             outer.Position = UDim2.fromOffset(10, 20)
@@ -14026,7 +14750,7 @@ print("mat_color_reject", ok_air_col, ok_water_col)
             "region_props 2, 1, 1 true true -32000, -32000, -32000 32000, 32000, 32000",
             "paste_keep_empty Grass Rock",
             "paste_clear_empty Grass Air",
-            "paste_blank 0, 0, 0 Grass",
+            "paste_blank 1, 1, 1 Grass",
             "wtc_neg -1, -1, -2 -2, -6, -10 -4, -8, -12",
             "wtc_prefer_pos 0, 0, 0 0, 1, 0",
             "wtc_prefer_low 0, 0, 0 0, -1, 0",
@@ -14682,7 +15406,7 @@ end
         };
         for side in [crate::runtime::Side::Client, crate::runtime::Side::Server] {
             let (requests, humanoid, tool) = run(side);
-            assert_eq!(requests, vec![(humanoid, Some(tool)), (humanoid, None)], "side={side:?}");
+            assert_eq!(requests, vec![(humanoid, Some(tool), true), (humanoid, None, true)], "side={side:?}");
         }
     }
 
@@ -14836,9 +15560,14 @@ fn equip_now(lua: &Lua, humanoid: Ref, tool: Option<Ref>) -> mlua::Result<()> {
         let player = players.and_then(|ps| {
             d.dom.get_by_ref(ps)?.children().iter().copied().find(|p| matches!(d.prop(*p, "Character"), Some(Variant::Ref(m)) if m == model))
         });
-        let backpack = player
-            .and_then(|p| d.dom.get_by_ref(p)?.children().iter().copied().find(|c| d.dom.get_by_ref(*c).is_some_and(|i| i.class == "Backpack")))
-            .or_else(|| tool.and_then(|t| d.dom.get_by_ref(t).map(|i| i.parent())).filter(|p| p.is_some()));
+        let in_dm = d.dom.get_by_ref(model).is_some_and(|mi| mi.parent().is_some());
+        let backpack = if in_dm {
+            player
+                .and_then(|p| d.dom.get_by_ref(p)?.children().iter().copied().find(|c| d.dom.get_by_ref(*c).is_some_and(|i| i.class == "Backpack")))
+                .or_else(|| tool.and_then(|t| d.dom.get_by_ref(t).map(|i| i.parent())).filter(|p| p.is_some()))
+        } else {
+            None
+        };
         (model, held, backpack)
     };
     let dest = backpack.unwrap_or_else(Ref::none);
@@ -14893,6 +15622,13 @@ pub(crate) fn script_tool_move(lua: &Lua, tool: Ref, new_parent: Ref) -> mlua::R
         return Ok(Some((h, Some(tool))));
     }
     let to_backpack = d.class_of(new_parent).is_some_and(|k| k == "Backpack");
+    // (a client's drop, out of the character into the Workspace itself,
+    // reaches its server at the receive point too: REE services/tools.rs
+    // "A client's own tools")
+    let dropped = w.side == Side::Client && d.workspace() == Some(new_parent);
+    if dropped {
+        return Ok(humanoid_of(old).map(|h| (h, Some(tool))));
+    }
     Ok(humanoid_of(old).filter(|_| to_backpack).map(|h| (h, None)))
 }
 

@@ -973,9 +973,11 @@ pub fn interp(pts: &[(f32, f32)], x: f32) -> f32 {
 }
 
 /// AudioEmitter distance attenuation (Enum.DistanceAttenuationMode value),
-/// measured in Studio: Custom uses the curve (or, empty, Inverse over 4..10000);
-/// Inverse = min/d; Linear = (max-d)/(max-min); LinearSquared its square;
-/// InverseTapered = min(Inverse, LinearSquared); 0 at or past max.
+/// measured in Studio: Custom uses the curve (or, empty, InverseTapered over
+/// 4..10000: REE audio_attenuation "inverse d=9999 1.0008005e-08", the
+/// squared fade near the bound); Inverse = min/d; Linear = (max-d)/(max-min);
+/// LinearSquared its square; InverseTapered = min(Inverse, LinearSquared);
+/// 0 at or past max.
 pub fn distance_gain(mode: u32, curve: &[(f32, f32)], bounds: (f32, f32), d: f32) -> f32 {
     let (min, max) = if mode == 0 { (4.0, 10000.0) } else { bounds };
     if mode == 0 && !curve.is_empty() {
@@ -994,7 +996,7 @@ pub fn distance_gain(mode: u32, curve: &[(f32, f32)], bounds: (f32, f32), d: f32
     match mode {
         2 => lin,
         3 => lin * lin,
-        1 => inv.min(lin * lin),
+        0 | 1 => inv.min(lin * lin),
         _ => inv,
     }
 }

@@ -7571,6 +7571,7 @@ dependencies = [
  "serde_json",
  "sha1 0.11.0",
  "sha2 0.10.9",
+ "skrifa",
  "tungstenite",
  "ureq",
  "wasm-bindgen",

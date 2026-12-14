@@ -48,7 +48,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set("__rs_actor_owns", lua.create_function(|lua, r: Option<LInst>| {
         Ok(match lua.app_data_ref::<Local>() {
             Some(a) => r.is_none_or(|r| r.0 == a.actor),
-            None => r.is_some_and(|r| !actor_scheduler::has_worker(lua, r.0)),
+            // (and only to a script under that Actor: REE actor_message_args
+            // "bind on a new Actor: false Calling BindToMessage ...")
+            None => r.is_some_and(|r| {
+                !actor_scheduler::has_worker(lua, r.0)
+                    && security::current_script(lua)
+                        .is_some_and(|s| world(lua).is_ok_and(|w| w.d().is_ancestor(r.0, s)))
+            }),
         })
     })?)?;
     // (The side's own VM has no phases: a script under an Actor that runs
@@ -549,7 +555,7 @@ fn serial(rt: &Runtime, action: Serial) -> mlua::Result<()> {
         }
         Serial::Message(m) => {
             let seq = world(lua)?.conn_seq;
-            let args = m.args.iter().map(|x| x.unpack(lua)).collect::<mlua::Result<Vec<_>>>()?;
+            let args = m.args.iter().map(|x| super::table_copy::message_arg(lua, x)).collect::<mlua::Result<Vec<_>>>()?;
             let key = sig_key_name(lua, &format!("ActorMessage:{}", m.topic));
             signal_timing::deliver_deferred(lua, m.actor, key, args, seq, 0);
         }
@@ -560,7 +566,7 @@ fn serial(rt: &Runtime, action: Serial) -> mlua::Result<()> {
         }
         Serial::Timers(dt) => rt.step_actor_timers(dt),
         Serial::Stop(ids, retired) => {
-            stop_script_callbacks(lua, &ids.into_iter().collect(), retired);
+            stop_script_callbacks(lua, &ids.into_iter().collect(), retired, false);
         }
     }
     native_drain(lua);

@@ -506,17 +506,18 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         ("Player", "TeamColor") => Some(Variant::BrickColor(rbx_dom_weak::types::BrickColor::White)),
         ("Player", "Neutral") => Some(Variant::Bool(true)),
         ("BubbleChatMessageProperties", "TailVisible") => Some(Variant::Bool(true)),
-        // Fire / Smoke constructor defaults (
-        // Fire ctor, Smoke ctor ).
+        // Fire / Smoke constructor defaults. Fire's colours are bytes scaled by
+        // `1 / 255` (a multiply: Color reads 0.92549026, SecondaryColor's B
+        // 0.215686291 in Roblox; REE tools/parity/expected/instances.txt).
         ("Fire", "Color") => Some(Variant::Color3(rbx_dom_weak::types::Color3::new(
-            236.0 / 255.0,
-            139.0 / 255.0,
-            70.0 / 255.0,
+            236.0 * (1.0 / 255.0),
+            139.0 * (1.0 / 255.0),
+            70.0 * (1.0 / 255.0),
         ))),
         ("Fire", "SecondaryColor") => Some(Variant::Color3(rbx_dom_weak::types::Color3::new(
-            139.0 / 255.0,
-            80.0 / 255.0,
-            55.0 / 255.0,
+            139.0 * (1.0 / 255.0),
+            80.0 * (1.0 / 255.0),
+            55.0 * (1.0 / 255.0),
         ))),
         ("Fire", "Size") => Some(Variant::Float32(5.0)),
         ("Fire", "Heat") => Some(Variant::Float32(9.0)),

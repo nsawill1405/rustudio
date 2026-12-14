@@ -2,6 +2,13 @@
  "version": 1,
  "values": [
   {"group":"networking","name":"Player transport ping sample interval","value":0.5,"unit":"s","source":"Studio 0.750"},
+  {"group":"characters","name":"Spawn point with no SpawnLocation (height)","value":100,"unit":"studs","source":"Studio 0.747 (REE server.luau Place, loopback/character_r15)"},
+  {"group":"characters","name":"Spawned character's lift above its spawn point","value":0.01,"unit":"studs","source":"Studio 0.747 (REE server.luau Place)"},
+  {"group":"characters","name":"Default R15 body's root above its lowest point at a spawn","value":3.0000112056732178,"unit":"studs","source":"Studio 0.747 (REE server.luau R15_HEIGHT)"},
+  {"group":"characters","name":"Join wait for an avatar's appearance with no web","value":128,"unit":"frames","source":"Studio 0.747 offline (REE loopback/character_appearance_offline)"},
+  {"group":"characters","name":"LoadCharacter wait for an avatar's appearance with no web","value":121,"unit":"frames","source":"Studio 0.747 offline (REE loopback/character_load)"},
+  {"group":"characters","name":"Avatar web request failure time with no web","value":2,"unit":"s","source":"Studio 0.747 offline (REE server.luau AppearanceWait)"},
+  {"group":"scripting","name":"os.date convertible time range (nil outside)","value":[-43200,32535215999],"unit":"s","source":"REE tools/parity/expected/buffer_vector_time.txt and datetime.txt, Studio 0.747"},
   {"group":"streaming","name":"Workspace streaming radius bounds","value":[64,2097088],"unit":"studs","source":"Studio 0.750, target at least minimum"},
   {"group":"streaming","name":"Absolute limit for occupied focus coordinates","value":1000000,"unit":"studs","source":"Studio 0.750 replication focus tracking"},
   {"group":"geometry","name":"EditableImage maximum side in experience and Edit","value":[1024,2048],"unit":"pixels","source":"Studio 0.750"},
@@ -1086,6 +1093,41 @@
    "group": "performance",
    "value": 2,
    "unit": "s",
+   "estimated": true
+  },
+  {
+   "name": "window frames in flight (Wayland, with presentation clock)",
+   "group": "performance",
+   "value": 2,
+   "unit": "frame callbacks",
+   "source": "measured, niri 165 Hz: one in flight ran 5 ms frames every other refresh"
+  },
+  {
+   "name": "paced frame ready phase",
+   "group": "performance",
+   "value": 0.5,
+   "unit": "refresh after a vblank",
+   "estimated": true
+  },
+  {
+   "name": "paced frame GPU margin",
+   "group": "performance",
+   "value": 1.0,
+   "unit": "ms",
+   "source": "measured: submit to GPU done p90 0.5-1.3 ms"
+  },
+  {
+   "name": "paced frame redraw estimate",
+   "group": "performance",
+   "value": [32, 0.75],
+   "unit": "frames, quantile",
+   "estimated": true
+  },
+  {
+   "name": "paced frame early tolerance",
+   "group": "performance",
+   "value": 0.5,
+   "unit": "ms",
    "estimated": true
   },
   {

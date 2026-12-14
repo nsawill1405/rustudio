@@ -187,7 +187,9 @@ mlua = { path = "vendor/mlua" }
 egui = { path = "vendor/egui" }
 # egui-wgpu 0.36.2 + a Mailbox request that falls back to Fifo when the
 # surface lists no mailbox (src/winit.rs, marked rustudio): the editor's
-# interactive present mode (offscreen.rs wgpu_options).
+# interactive present mode (offscreen.rs wgpu_options). And a present
+# observer (set_present_observer) that sees the root window's acquire,
+# submit and present: src/present_pacing.rs, src/present_trace.rs.
 egui-wgpu = { path = "vendor/egui-wgpu" }
 # epaint 0.36.2 + Fonts::set_measure_only (marked rustudio): TextScaled's
 # trial sizes are laid out without rasterizing their glyphs. Rasterizing was
@@ -196,6 +198,22 @@ egui-wgpu = { path = "vendor/egui-wgpu" }
 # session, their GUIs walked again every frame (round 3). And
 # TextFormat::outline (text/font.rs, text_layout.rs, marked rustudio): each
 # glyph's outline stroked instead of filled, a text UIStroke (gui_walk.rs).
+# Studio text jobs (TextFormat::studio_text_size, marked rustudio) lay out at
+# Roblox's whole device px size, floor(size x pixels per point)
+# (font.rs studio_pixel_size), and keep their wrap width as given
+# (fonts.rs layout_internal) instead of rounding it to whole points: Roblox
+# wraps at floor(box device px) (gui_walk.rs wrap_width), which at device
+# scale 1.5 is a third of a point, so no width rustudio passes survives the
+# rounding (RUR layout-autotext-linefit, a Roblox 0.747 client at 1.5x).
+# TextFormat::studio_advance (text_layout_types.rs StudioAdvance /
+# StudioGlyph, text_layout.rs ShapingContext::studio_px, font.rs
+# nominal_advance; marked rustudio, and its field in egui widget_text.rs):
+# a hook through which the application works out each glyph advance of a
+# Studio text job, given the glyph's hmtx and shaped advances, the face's
+# scale and its units per em, plus one i64 of state the job threads through
+# every section. rustudio puts Roblox's advance arithmetic there
+# (gui_walk.rs text_advance); without the hook a job keeps epaint's own
+# advances, and egui's UI text never sets it.
 epaint = { path = "vendor/epaint" }
 # egui_dock 0.21.1 + a pop-out button next to each tab's close × (TabViewer::
 # show_pop_out_button / on_pop_out, marked rustudio): src/panels.rs.
@@ -218,7 +236,10 @@ rapier3d = { path = "vendor/rapier3d" }
 # Android USB/Bluetooth mice and trackpads, emit WindowEvent::ModifiersChanged
 # from KeyEvent/MotionEvent meta_state, and map Ctrl+<key> control characters
 # back to logical letter keys so hardware-keyboard shortcuts (Ctrl+D/Z/C/V)
-# work on Android.
+# work on Android. And WindowExtWayland::set_max_frame_callbacks_in_flight
+# (src/platform_impl/linux/wayland/window/state.rs): a Wayland window may
+# begin a frame with two wl_surface.frame callbacks outstanding
+# (src/present_pacing.rs).
 winit = { path = "vendor/winit" }
 
 # Fast rebuilds for test runs by agents and for local iteration: release

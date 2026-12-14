@@ -36,6 +36,9 @@ zstd = "0.13"
 # geometry_ops' convex hull (rapier's parry).
 rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
 rustudio-account = { path = "../rustudio-account" }
+# gui.rs hinted_ellipsis: TextTruncate's ellipsis advances by its hinted
+# width (the skrifa epaint already shapes and draws with).
+skrifa = { version = "0.44", default-features = false, features = ["std", "autohint_shaping"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # services domain: HttpService (real HTTP), EncodingService (zstd, hashes).
@@ -70,3 +73,6 @@ web-sys = { version = "0.3", features = ["Headers", "RequestInit", "Response", "
 
 [dev-dependencies]
 rustudio-physics = { path = "../rustudio-physics", features = ["test-support"] }
+# egui types in vendor/egui-wgpu's renderer need its `capture` feature; the lib
+# tests build with it (the normal dependency above does not enable it).
+egui-wgpu = { version = "0.36", features = ["capture"] }

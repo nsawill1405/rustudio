@@ -957,10 +957,12 @@ pub fn decide_lowend(caps: &GpuCaps) -> bool {
     on
 }
 
-/// Rank for picking an adapter: a real GPU before a software one, a native
-/// API before OpenGL, discrete before integrated. With
-/// WGPU_FORCE_FALLBACK_ADAPTER=1, software adapters rank first.
-pub fn adapter_rank(info: &wgpu::AdapterInfo, force_fallback: bool) -> u32 {
+/// Rank for picking an adapter: a real GPU before a software one, then the
+/// one WGPU_ADAPTER_NAME names (`wanted`, lowercase), a native API before
+/// OpenGL, discrete before integrated: Studio runs on the high-performance
+/// GPU of a hybrid laptop (observed: it uses the discrete GPU by default).
+/// With WGPU_FORCE_FALLBACK_ADAPTER=1, software adapters rank first.
+pub fn adapter_rank(info: &wgpu::AdapterInfo, force_fallback: bool, wanted: Option<&str>) -> u32 {
     let cpu = info.device_type == wgpu::DeviceType::Cpu
         || info.name.contains("Microsoft Basic Render Driver")
         || info.name.to_ascii_lowercase().contains("llvmpipe");
@@ -973,7 +975,8 @@ pub fn adapter_rank(info: &wgpu::AdapterInfo, force_fallback: bool) -> u32 {
     };
     let api = if info.backend == wgpu::Backend::Gl { 1 } else { 0 };
     let soft = if cpu != force_fallback { 1 } else { 0 };
-    soft * 100 + api * 10 + device
+    let other = if wanted.is_some_and(|w| !named(info, w)) { 1 } else { 0 };
+    soft * 1000 + other * 100 + api * 10 + device
 }
 
 /// WGPU_FORCE_FALLBACK_ADAPTER=1: pick the software adapter (WARP on
@@ -982,17 +985,37 @@ pub fn force_fallback() -> bool {
     matches!(std::env::var("WGPU_FORCE_FALLBACK_ADAPTER").ok().as_deref(), Some("1" | "true"))
 }
 
+/// WGPU_ADAPTER_NAME (wgpu's own variable), lowercase: run on the adapter
+/// whose name contains it ("7700S" or "780M" on a hybrid laptop).
+pub fn wanted_adapter_name() -> Option<String> {
+    std::env::var("WGPU_ADAPTER_NAME").ok().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty())
+}
+
+/// Whether the adapter's name contains `wanted` (lowercase).
+fn named(info: &wgpu::AdapterInfo, wanted: &str) -> bool {
+    info.name.to_lowercase().contains(wanted)
+}
+
 /// The adapters in the order to try them: surface-compatible ones ranked
 /// by [`adapter_rank`] (so on Windows a real GPU through OpenGL beats WARP,
 /// the only DX12 adapter of an HD 4600 without a DX12 driver).
 pub fn rank_adapters(adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>) -> Vec<wgpu::Adapter> {
     let fallback = force_fallback();
-    let mut ranked: Vec<(u32, usize, wgpu::Adapter)> = adapters
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| surface.is_none_or(|s| a.is_surface_supported(s)))
-        .map(|(i, a)| (adapter_rank(&a.get_info(), fallback), i, a.clone()))
-        .collect();
+    let wanted = wanted_adapter_name();
+    let wanted = wanted.as_deref();
+    let mut found = false;
+    let mut ranked: Vec<(u32, usize, wgpu::Adapter)> = Vec::with_capacity(adapters.len());
+    for (i, a) in adapters.iter().enumerate() {
+        if surface.is_some_and(|s| !a.is_surface_supported(s)) {
+            continue;
+        }
+        let info = a.get_info();
+        found |= wanted.is_some_and(|w| named(&info, w));
+        ranked.push((adapter_rank(&info, fallback, wanted), i, a.clone()));
+    }
+    if let Some(w) = wanted.filter(|_| !found) {
+        log::warn!(target: "rustudio::gpu", "WGPU_ADAPTER_NAME={w}: no adapter that can draw here has that name; taking the default one");
+    }
     ranked.sort_by_key(|(rank, i, _)| (*rank, *i));
     ranked.into_iter().map(|(_, _, a)| a).collect()
 }
@@ -1300,9 +1323,27 @@ mod tests {
         let warp = info("Microsoft Basic Render Driver", B::Dx12, D::Cpu);
         let gl = info("Intel(R) HD Graphics 4600", B::Gl, D::IntegratedGpu);
         let dx = info("Intel(R) HD Graphics 4600", B::Dx12, D::IntegratedGpu);
-        assert!(adapter_rank(&gl, false) < adapter_rank(&warp, false));
-        assert!(adapter_rank(&dx, false) < adapter_rank(&gl, false));
-        assert!(adapter_rank(&warp, true) < adapter_rank(&gl, true));
+        assert!(adapter_rank(&gl, false, None) < adapter_rank(&warp, false, None));
+        assert!(adapter_rank(&dx, false, None) < adapter_rank(&gl, false, None));
+        assert!(adapter_rank(&warp, true, None) < adapter_rank(&gl, true, None));
+    }
+
+    /// A hybrid laptop: the discrete GPU by default, the integrated one when
+    /// WGPU_ADAPTER_NAME names it, but never a software adapter over a real
+    /// GPU, even a named one (WGPU_FORCE_FALLBACK_ADAPTER=1 picks that).
+    #[test]
+    fn a_named_adapter_ranks_first_among_real_gpus() {
+        use wgpu::{Backend as B, DeviceType as D};
+        let igpu = info("AMD Radeon 780M Graphics (RADV PHOENIX)", B::Vulkan, D::IntegratedGpu);
+        let dgpu = info("AMD Radeon RX 7700S (RADV NAVI33)", B::Vulkan, D::DiscreteGpu);
+        let dgpu_gl = info("AMD Radeon RX 7700S (radeonsi, navi33, LLVM 21.1.8, DRM 3.64)", B::Gl, D::DiscreteGpu);
+        let sw = info("llvmpipe (LLVM 21.1.8, 256 bits)", B::Vulkan, D::Cpu);
+        assert!(adapter_rank(&dgpu, false, None) < adapter_rank(&igpu, false, None));
+        assert!(adapter_rank(&igpu, false, Some("780m")) < adapter_rank(&dgpu, false, Some("780m")));
+        assert!(adapter_rank(&dgpu, false, Some("7700s")) < adapter_rank(&dgpu_gl, false, Some("7700s")));
+        assert!(adapter_rank(&dgpu_gl, false, Some("7700s")) < adapter_rank(&igpu, false, Some("7700s")));
+        assert!(adapter_rank(&igpu, false, Some("llvmpipe")) < adapter_rank(&sw, false, Some("llvmpipe")));
+        assert!(adapter_rank(&sw, true, Some("llvmpipe")) < adapter_rank(&dgpu, true, Some("llvmpipe")));
     }
 
     #[test]
@@ -1547,9 +1588,9 @@ mod tests {
         let sw = info("llvmpipe", B::Vulkan, D::Cpu);
         // Vulkan must always beat GLES, including on PowerVR (Android EGL
         // `create_window_surface` fails with BadSurface/BadAlloc on PowerVR).
-        assert!(adapter_rank(&pvr_vk, false) < adapter_rank(&pvr_gl, false));
-        assert!(adapter_rank(&dxt_vk, false) < adapter_rank(&dxt_gl, false));
-        assert!(adapter_rank(&pvr_gl, false) < adapter_rank(&sw, false));
+        assert!(adapter_rank(&pvr_vk, false, None) < adapter_rank(&pvr_gl, false, None));
+        assert!(adapter_rank(&dxt_vk, false, None) < adapter_rank(&dxt_gl, false, None));
+        assert!(adapter_rank(&pvr_gl, false, None) < adapter_rank(&sw, false, None));
         assert!(is_powervr_gpu("PowerVR Rogue GE8320"));
         assert!(is_powervr_gpu("PowerVR DXT-48-1536"));
         assert!(is_powervr_gpu("Imagination GE8300"));

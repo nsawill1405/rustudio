@@ -1206,21 +1206,9 @@ impl PluginHost {
         if !pending_triggers.is_empty() {
             flush_pending_triggers(&e.rt, pending_triggers, log);
         }
-        let rs_listening = rustudio_engine::runtime::world(&e.rt.lua)
-            .ok()
-            .and_then(|w| {
-                let d = w.d();
-                let rs = d.find_child(d.dom.root_ref(), "RunService")?;
-                w.listening.contains(&rs).then_some(rs)
-            });
-        if let Some(rs) = rs_listening {
-            e.rt.fire(rs, "Heartbeat", vec![Value::Number(dt)]);
-            if rendering {
-                e.rt.fire(rs, "RenderStepped", vec![Value::Number(dt)]);
-                e.rt.fire(rs, "PreRender", vec![Value::Number(dt)]);
-            }
-        }
-        e.rt.step(dt);
+        // Studio's edit frame: the render step (when drawn), then the
+        // Heartbeat step (runtime::Runtime::edit_frame).
+        e.rt.edit_frame(dt, rendering);
         if !pending_triggers.is_empty() {
             flush_pending_triggers(&e.rt, pending_triggers, log);
         }

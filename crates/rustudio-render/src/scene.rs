@@ -3109,9 +3109,11 @@ fn part_draw_with_ctx(
     // material. Resolve this after SpecialMesh, even while the image loads.
     // ForceField uses its texture as a pulse mask instead.
     let flat_texture = !has_active_sa && texture_id.is_some() && material_id != 1584;
-    // Studio ignores texel alpha through 1% effective transparency. Keep
-    // pass selection and the fragment shader on the same side of that edge.
-    if flat_texture && transparency < mech::MESH_TEXTURE_BLEND_THRESHOLD {
+    // Studio's opaque threshold applies to vertex alpha even without
+    // a texture. Do not fold glass or force-field opacity into this rule.
+    let plain_mesh = class == "MeshPart" && !character_part && !has_active_sa
+        && !matches!(material_id, 1568 | 1584);
+    if (flat_texture || plain_mesh) && transparency < mech::MESH_TEXTURE_BLEND_THRESHOLD {
         alpha = 1.0;
     }
     let material = if has_active_sa || flat_texture {
@@ -3471,6 +3473,12 @@ mod tint_tests {
                 .with_property("LocalTransparencyModifier", local));
             assert_eq!(p.alpha == 1.0, opaque, "T={t}, LTM={local}");
             assert_eq!(p.material, 0.0);
+        }
+        // Vertex alpha alone uses the same boundary as a texture. A
+        // translucent overlay sharing the mesh must still use its alpha.
+        for (t, opaque) in [(0.01f32, true), (0.0101, false), (0.02, false)] {
+            let p = draw(mesh(272).with_property("Transparency", t));
+            assert_eq!(p.alpha == 1.0, opaque, "untextured mesh at {t}");
         }
     }
 

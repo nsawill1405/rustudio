@@ -149,6 +149,12 @@ const CLAMPS: &[(&str, &str, f32, f32)] = &[
     ("AudioPlayer", "Volume", 0.0, 10.0),
     ("VideoFrame", "Volume", 0.0, 10.0),
     ("AudioPlayer", "PlaybackSpeed", 0.0, 20.0),
+    // (REE sound_group_volume: 0..10, a NaN ignored; sound_pitch and
+    // sound_transport: PlaybackSpeed and its alias Pitch 0..20)
+    ("Sound", "Volume", 0.0, 10.0),
+    ("SoundGroup", "Volume", 0.0, 10.0),
+    ("Sound", "PlaybackSpeed", 0.0, 20.0),
+    ("Sound", "Pitch", 0.0, 20.0),
     ("AudioFilter", "Frequency", 20.0, 22000.0),
     ("AudioFilter", "Gain", -30.0, 30.0),
     ("AudioFilter", "Q", 0.1, 10.0),
@@ -446,7 +452,6 @@ pub struct Media {
     /// (emitter, listener) → the L/R gains the last block ended on.
     pans: HashMap<(Ref, Ref), (f32, f32)>,
     access: HashMap<Ref, Vec<i64>>,
-    mixer_time: f64,
     carry: f64,
     actions: Vec<Action>,
     next_action: i64,
@@ -457,6 +462,10 @@ pub struct Media {
     /// Playing sounds whose scripts explicitly read `Sound.PlaybackLoudness`.
     loudness_loads: HashMap<String, Option<Load>>,
     pub misc: misc::MiscState,
+    /// Deferred `Wire.Changed("Connected")` events fired on the next audio step (`audio_wires`).
+    later_connected: Vec<Ref>,
+    /// Deferred `WiringChanged(false)` on the remaining end when one end left the DataModel.
+    later_apart: Vec<(Ref, String, Ref, Ref)>,
 }
 
 impl Default for Media {
@@ -481,14 +490,15 @@ impl Default for Media {
             readers: HashMap::new(),
             pans: HashMap::new(),
             access: HashMap::new(),
-            mixer_time: 0.0,
             carry: 0.0,
             actions: Vec::new(),
-            next_action: 1,
+            next_action: 0,
             sound_assets: HashMap::new(),
             sound_loads: HashMap::new(),
             loudness_loads: HashMap::new(),
             misc: Default::default(),
+            later_connected: Vec::new(),
+            later_apart: Vec::new(),
         }
     }
 }
@@ -1101,7 +1111,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
         "GetUserIdAccessList" if class == "AudioDeviceInput" => get_access(lua, this),
         "SetUserIdAccessList" if class == "AudioDeviceInput" => set_access(lua, this, args),
         "GetMixerTime" if class == "SoundService" => {
-            media(lua).map(|m| one(Value::Number(m.mixer_time)))
+            mixer_now(lua).map(|t| one(Value::Number(t)))
         }
         // Studio (2026-11, game and command bar alike).
         "SetInputDevice" if class == "SoundService" => Err(rt_err(
@@ -1190,7 +1200,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
     // Studio's clamps.
     if let Some((_, _, lo, hi)) = CLAMPS.iter().find(|(c, p, _, _)| *c == class && *p == key) {
         if let Some(n) = crate::ltypes::num(value) {
-            if class == "VideoFrame" && n.is_nan() {
+            if matches!(class, "VideoFrame" | "Sound" | "SoundGroup") && n.is_nan() {
                 return Ok(true);
             }
             let c = if class == "AudioPlayer" && matches!(key, "Volume" | "PlaybackSpeed") && n.is_nan() {
@@ -1289,9 +1299,20 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 if n.is_nan() {
                     return Ok(true);
                 }
-                if let Some(p) = media(lua)?.players.get_mut(&r) {
+                let old = media(lua)?.players.get_mut(&r).map(|p| {
+                    let old = p.pos;
                     p.pos = if p.playing { n.max(0.0) } else { n };
                     p.reset_next = false;
+                    old
+                });
+                // The store below signals against the playhead, not the
+                // last value written (REE audio_player: 0 written after a
+                // Stop that kept 0.1 fires "A.Changed TimePosition").
+                if let Some(old) = old {
+                    let mut w = world(lua)?;
+                    if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
+                        i.properties.insert(ustr("TimePosition"), Variant::Float64(old));
+                    }
                 }
             }
             Ok(false)
@@ -1415,8 +1436,8 @@ fn set_wire_prop(lua: &Lua, r: Ref, key: &str, value: &Value) -> mlua::Result<()
                 }
                 None => {
                     return Err(rt_err(format!(
-                        "Unable to assign property {key}. Object expected, got {}",
-                        value.type_name()
+                        "Unable to assign property {key}. Instance expected, got {}",
+                        crate::cmeta::type_name(value)
                     )))
                 }
             },
@@ -1458,13 +1479,18 @@ fn set_wire_prop(lua: &Lua, r: Ref, key: &str, value: &Value) -> mlua::Result<()
             .map(|rec| (rec.on_source, rec.on_target, rec.connected))
             .unwrap_or((false, false, false));
         let wire_in = in_dm(world(lua)?.d(), r);
-        if wire_in && (old_on_src != old_on_tgt || (before_ends.0.is_none() && before_ends.2.is_none())) {
-            let mut w = world(lua)?;
-            w.fire(r, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
-            w.fire(r, "Changed:Connected", vec![]);
+        if wire_in {
+            if old_on_src != old_on_tgt || (before_ends.0.is_none() && before_ends.2.is_none()) {
+                let mut w = world(lua)?;
+                w.fire(r, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+                w.fire(r, "Changed:Connected", vec![]);
+            }
+            validate(lua, r, true)?;
+            sync_wire_rewired(lua, r, old_conn)?;
+        } else {
+            validate(lua, r, false)?;
+            media(lua)?.later_connected.push(r);
         }
-        validate(lua, r, true)?;
-        sync_wire_rewired(lua, r, old_conn)?;
         let mut w = world(lua)?;
         w.fire(r, "Changed", vec![Value::String(lua.create_string(key)?)]);
         w.fire(r, &format!("Changed:{key}"), vec![]);
@@ -1827,6 +1853,172 @@ fn sync_wire_rewired(lua: &Lua, wire: Ref, _old_conn: bool) -> mlua::Result<()> 
     Ok(())
 }
 
+/// Called from `set_parent_opts` when a subtree enters or leaves the DataModel (`audio_wires`).
+pub fn on_parent_changed(
+    lua: &Lua,
+    _root: Ref,
+    old_in_dm: bool,
+    new_in_dm: bool,
+    descendants: &[Ref],
+) -> mlua::Result<()> {
+    if lua.app_data_ref::<Media>().is_none() {
+        return Ok(());
+    }
+    let desc_set: HashSet<Ref> = descendants.iter().copied().collect();
+    // 1. Wires inside the moved subtree.
+    let moved_wires: Vec<Ref> = {
+        let w = world(lua)?;
+        let d = w.d();
+        descendants
+            .iter()
+            .copied()
+            .filter(|&x| class_of(d, x) == "Wire")
+            .collect()
+    };
+    for &wire in &moved_wires {
+        let old_rec = media(lua)?.wires.get(&wire).cloned().unwrap_or_default();
+        let wv = inst_value(lua, wire)?;
+        if !old_in_dm && new_in_dm {
+            validate(lua, wire, true)?;
+            let (now, new_ends, on_src, on_tgt, no_ends, nil_end) = {
+                let w = world(lua)?;
+                let d = w.d();
+                let (s, sn, t, tn) = wire_ends(d, wire);
+                let rec = media(lua)?.wires.get(&wire).cloned().unwrap_or_default();
+                let now = rec.valid && rec.on_source && rec.on_target;
+                let ends = if now { s.zip(t).map(|(s, t)| (s, sn, t, tn)) } else { None };
+                (now, ends, rec.on_source, rec.on_target, s.is_none() && t.is_none(), s.is_none() || t.is_none())
+            };
+            {
+                let mut m = media(lua)?;
+                let rec = m.wires.entry(wire).or_default();
+                rec.connected = now;
+                rec.ends = new_ends.clone();
+                m.graph_rev += 1;
+            }
+            if on_src || on_tgt || no_ends {
+                let mut w = world(lua)?;
+                w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+                w.fire(wire, "Changed:Connected", vec![]);
+            }
+            if now {
+                if let Some((s, sn, t, tn)) = new_ends {
+                    let (sv, tv) = (inst_value(lua, s)?, inst_value(lua, t)?);
+                    let (snv, tnv) = (Value::String(lua.create_string(&sn)?), Value::String(lua.create_string(&tn)?));
+                    let mut w = world(lua)?;
+                    w.fire(s, "WiringChanged", vec![Value::Boolean(true), snv, wv.clone(), tv]);
+                    w.fire(t, "WiringChanged", vec![Value::Boolean(true), tnv, wv, sv]);
+                    w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+                    w.fire(wire, "Changed:Connected", vec![]);
+                }
+            }
+            if nil_end {
+                let mut w = world(lua)?;
+                w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+                w.fire(wire, "Changed:Connected", vec![]);
+            }
+        } else if old_in_dm && !new_in_dm {
+            if old_rec.connected {
+                if let Some((s, sn, t, tn)) = old_rec.ends {
+                    let (s_in, t_in) = {
+                        let w = world(lua)?;
+                        let d = w.d();
+                        (in_dm(d, s), in_dm(d, t))
+                    };
+                    let (sv, tv) = (inst_value(lua, s)?, inst_value(lua, t)?);
+                    let (snv, tnv) = (Value::String(lua.create_string(&sn)?), Value::String(lua.create_string(&tn)?));
+                    let mut w = world(lua)?;
+                    if s_in {
+                        w.fire(s, "WiringChanged", vec![Value::Boolean(false), snv, wv.clone(), tv]);
+                    }
+                    if t_in {
+                        w.fire(t, "WiringChanged", vec![Value::Boolean(false), tnv, wv, sv]);
+                    }
+                }
+            }
+            let mut m = media(lua)?;
+            let rec = m.wires.entry(wire).or_default();
+            rec.connected = false;
+            rec.on_source = false;
+            rec.on_target = false;
+            rec.ends = None;
+            m.later_connected.push(wire);
+            m.graph_rev += 1;
+        }
+    }
+    // 2. Other in-DM wires whose source or target moved into or out of the DataModel.
+    let other_wires: Vec<Ref> = {
+        let m = media(lua)?;
+        let w = world(lua)?;
+        let d = w.d();
+        m.wire_order
+            .iter()
+            .copied()
+            .filter(|wr| !moved_wires.contains(wr) && d.exists(*wr) && in_dm(d, *wr))
+            .collect()
+    };
+    for wire in other_wires {
+        let (s, sn, t, tn) = wire_ends(world(lua)?.d(), wire);
+        let s_moved = s.is_some_and(|n| desc_set.contains(&n));
+        let t_moved = t.is_some_and(|n| desc_set.contains(&n));
+        if !s_moved && !t_moved {
+            continue;
+        }
+        let old_rec = media(lua)?.wires.get(&wire).cloned().unwrap_or_default();
+        if old_in_dm && !new_in_dm {
+            if old_rec.connected {
+                let wv = inst_value(lua, wire)?;
+                if let Some((os, osn, ot, otn)) = old_rec.ends {
+                    let (sv, tv) = (inst_value(lua, os)?, inst_value(lua, ot)?);
+                    if s_moved {
+                        let snv = Value::String(lua.create_string(&osn)?);
+                        world(lua)?.fire(os, "WiringChanged", vec![Value::Boolean(false), snv, wv.clone(), tv.clone()]);
+                        if !t_moved {
+                            media(lua)?.later_apart.push((ot, otn.clone(), wire, os));
+                        }
+                    }
+                    if t_moved {
+                        let tnv = Value::String(lua.create_string(&otn)?);
+                        world(lua)?.fire(ot, "WiringChanged", vec![Value::Boolean(false), tnv, wv, sv]);
+                        if !s_moved {
+                            media(lua)?.later_apart.push((os, osn, wire, ot));
+                        }
+                    }
+                }
+            }
+            let mut m = media(lua)?;
+            let rec = m.wires.entry(wire).or_default();
+            rec.connected = false;
+            if s_moved { rec.on_source = false; }
+            if t_moved { rec.on_target = false; }
+            rec.ends = None;
+            m.graph_rev += 1;
+        } else if !old_in_dm && new_in_dm {
+            validate(lua, wire, false)?;
+            let now = media(lua)?.wires.get(&wire).is_some_and(|r| r.valid && r.on_source && r.on_target);
+            let new_ends = if now { s.zip(t).map(|(s, t)| (s, sn, t, tn)) } else { None };
+            {
+                let mut m = media(lua)?;
+                let rec = m.wires.entry(wire).or_default();
+                rec.connected = now;
+                rec.ends = new_ends.clone();
+                m.graph_rev += 1;
+            }
+            if now && !old_rec.connected {
+                if let Some((s, sn, t, tn)) = new_ends {
+                    let wv = inst_value(lua, wire)?;
+                    let (sv, tv) = (inst_value(lua, s)?, inst_value(lua, t)?);
+                    let (snv, tnv) = (Value::String(lua.create_string(&sn)?), Value::String(lua.create_string(&tn)?));
+                    let mut w = world(lua)?;
+                    w.fire(s, "WiringChanged", vec![Value::Boolean(true), snv, wv.clone(), tv]);
+                    w.fire(t, "WiringChanged", vec![Value::Boolean(true), tnv, wv, sv]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Finds wires and audio nodes in the DataModel (at most once per frame
 /// unless `force`): wires made by Clone or loaded from a file are only seen
 /// this way.
@@ -1921,7 +2113,26 @@ fn refresh(lua: &Lua, force: bool) -> mlua::Result<()> {
             m.indexed_wires = wires;
         }
         m.sounds = sounds;
-        m.indexed_wires.iter().filter(|w| !m.wires.contains_key(w)).copied().collect()
+        let mut to_check: Vec<Ref> = Vec::new();
+        let d = world(lua)?;
+        let doc = d.d();
+        for &w in &m.indexed_wires {
+            let needs = match m.wires.get(&w) {
+                None => true,
+                Some(rec) => {
+                    let (s, sn, t, tn) = wire_ends(doc, w);
+                    let s_in = s.is_some_and(|x| in_dm(doc, x));
+                    let t_in = t.is_some_and(|x| in_dm(doc, x));
+                    let want_half = (s.is_none() && t_in && !rec.on_target)
+                        || (t.is_none() && s_in && !rec.on_source);
+                    want_half || rec.seen.as_ref() != Some(&(s, sn, t, tn))
+                }
+            };
+            if needs {
+                to_check.push(w);
+            }
+        }
+        to_check
     };
     for w in fresh {
         validate(lua, w, false)?;
@@ -1995,7 +2206,7 @@ fn connected_wires(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<Mult
 // ----------------------------------------------------------------- players
 
 fn ensure_player(lua: &Lua, r: Ref) -> mlua::Result<()> {
-    let settled = media(lua)?.players.get(&r).map(|p| p.pcm.is_some() || p.loading.is_some() || p.failed);
+    let settled = media(lua)?.players.get(&r).map(|p| (p.pcm.is_some() || p.loading.is_some(), p.failed));
     match settled {
         None => {
             media(lua)?.players.insert(r, PlayerState::default());
@@ -2003,12 +2214,52 @@ fn ensure_player(lua: &Lua, r: Ref) -> mlua::Result<()> {
             // the DataModel).
             asset_changed(lua, r)?;
         }
-        // Registered outside the DataModel (a fresh Clone that was read
-        // before it was parented): it loads when it gets there.
-        Some(false) if in_dm(world(lua)?.d(), r) => asset_changed(lua, r)?,
+        // Outside the DataModel (a fresh Clone read before it was
+        // parented, or one that came in): it loads once it gets there, a
+        // cached asset too ready from a later frame, and AutoPlay plays from
+        // then (REE audio_player "autoplay in: ready false playing true len
+        // 0").
+        Some((false, false)) if in_dm(world(lua)?.d(), r) => {
+            let defer = !asset_held(lua, r)?;
+            asset_changed_opts(lua, r, defer)?;
+            let started = media(lua)?.players.get(&r).is_some_and(|p| p.loading.is_some() && !p.playing);
+            if started && pb(world(lua)?.d(), r, "AutoPlay", false) {
+                set_playing(lua, r, true)?;
+            }
+        }
+        // Out of the DataModel its asset unloads, though it plays on (REE
+        // audio_player "played then out: ready false playing true len 0").
+        Some((true, _)) if !in_dm(world(lua)?.d(), r) => {
+            let had = media(lua)?.players.get_mut(&r).is_some_and(|p| {
+                p.loading = None;
+                p.pcm.take().is_some()
+            });
+            if had {
+                store_prop(lua, r, "IsReady", Variant::Bool(false))?;
+                store_prop(lua, r, "TimeLength", Variant::Float64(0.0))?;
+            }
+        }
         Some(_) => {}
     }
     Ok(())
+}
+
+/// Whether another instance in the DataModel holds `r`'s asset: a Sound
+/// with it as its SoundId or an AudioPlayer that has it or is loading it.
+/// Then `r` is ready as it comes in (REE audio_player "with a Sound holding
+/// it: ready true playing false len 10"); else its load takes a frame.
+fn asset_held(lua: &Lua, r: Ref) -> mlua::Result<bool> {
+    let w = world(lua)?;
+    let d = w.d();
+    let a = pstr(d, r, "Asset");
+    let id = if a.is_empty() { pstr(d, r, "AudioContent") } else { a };
+    if id.trim().is_empty() {
+        return Ok(false);
+    }
+    let m = media(lua)?;
+    let live = |o: Ref| o != r && d.exists(o) && in_dm(d, o);
+    Ok(m.players.iter().any(|(&o, p)| (p.pcm.is_some() || p.loading.is_some()) && p.asset == id && live(o))
+        || m.sound_assets.iter().any(|(&s, a)| *a == id && live(s)))
 }
 
 fn asset_changed(lua: &Lua, r: Ref) -> mlua::Result<()> {
@@ -2160,15 +2411,36 @@ fn player_play(lua: &Lua, r: Ref, play: bool, args: &MultiValue) -> mlua::Result
         }
     }
     ensure_player(lua, r)?;
+    // A time ahead on the mixer clock takes an action id (one count a
+    // session, from 0) and Cancel can take it back; a Play plays from the
+    // call all the same, a Stop waits for its time. A time not ahead acts
+    // now and takes no id (REE audio_mixer "play ahead true 0 true",
+    // "played from the call true true", "play past ok nil true").
     if let Some(at) = crate::ltypes::num(&arg(args, 1)) {
-        let mut m = media(lua)?;
-        let id = m.next_action;
-        m.next_action += 1;
-        m.actions.push(Action { id, target: r, play, at });
-        return Ok(one(crate::lua_int(id)));
+        if at > mixer_now(lua)? {
+            if play {
+                set_playing(lua, r, true)?;
+            }
+            let mut m = media(lua)?;
+            let id = m.next_action;
+            m.next_action += 1;
+            m.actions.push(Action { id, target: r, play, at });
+            return Ok(one(crate::lua_int(id)));
+        }
     }
     set_playing(lua, r, play)?;
     Ok(one(Value::Nil))
+}
+
+/// SoundService:GetMixerTime: the mixer's clock in whole 1,024-sample blocks
+/// at 48 kHz, less 2^32. It reads the clock os.clock does, so it moves
+/// within a frame, with a script's time on the simulated clock (REE
+/// audio_mixer "seconds in 0..1e6 true", "by whole blocks true", "moves
+/// within a frame true").
+fn mixer_now(lua: &Lua) -> mlua::Result<f64> {
+    const BLOCK: f64 = 1024.0 / 48000.0;
+    let secs: f64 = lua.globals().get::<Table>("os")?.get::<Function>("clock")?.call(())?;
+    Ok((secs / BLOCK).floor() * BLOCK - 4_294_967_296.0)
 }
 
 fn cancel(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
@@ -2357,9 +2629,16 @@ fn get_curve(lua: &Lua, r: Ref, angle: bool) -> mlua::Result<MultiValue> {
 
 fn set_curve(lua: &Lua, r: Ref, class: &str, name: &str, args: &MultiValue) -> mlua::Result<MultiValue> {
     let angle = name == "SetAngleAttenuation";
-    let max_pts = if angle { 180 } else { 400 };
-    // Studio takes a non-table silently.
-    let Value::Table(t) = arg(args, 1) else { return Ok(MultiValue::new()) };
+    // (at most 400 entries in either curve, counted as given: REE
+    // audio_attenuation "size 401 false false")
+    const MAX_POINTS: usize = 400;
+    // Anything not a table (nil, a number, nothing) sets no points: the
+    // curve clears without an error (REE audio_attenuation "set nil ok(0)",
+    // then "get is a copy ok(1) #0").
+    let t = match arg(args, 1) {
+        Value::Table(t) => t,
+        _ => lua.create_table()?,
+    };
     let parse_num = |v: &Value| -> Option<f64> {
         match v {
             Value::Number(n) => Some(*n),
@@ -2368,12 +2647,13 @@ fn set_curve(lua: &Lua, r: Ref, class: &str, name: &str, args: &MultiValue) -> m
             _ => None,
         }
     };
-    let mut pts: Vec<(f32, f32)> = Vec::new();
+    // (written key, clamped key, value)
+    let mut given: Vec<(f64, f32, f32)> = Vec::new();
     for pair in t.pairs::<Value, Value>() {
         let (k, v) = pair?;
         let k = parse_num(&k).ok_or_else(|| rt_err(format!("{class}:{name}: numeric key expected.")))?;
         let v = parse_num(&v).ok_or_else(|| rt_err(format!("{class}:{name}: numeric value expected.")))?;
-        let k = if k.is_nan() {
+        let key = if k.is_nan() {
             0.0f32
         } else if angle {
             (k as f32).clamp(0.0, 180.0)
@@ -2383,11 +2663,20 @@ fn set_curve(lua: &Lua, r: Ref, class: &str, name: &str, args: &MultiValue) -> m
             (k as f32).clamp(0.0, f32::MAX)
         };
         let v = if v.is_nan() { 0.0f32 } else { (v as f32).clamp(0.0, 1.0) };
-        pts.retain(|p| p.0 != k);
-        pts.push((k, v));
+        given.push((if k.is_nan() { 0.0 } else { k }, key, v));
     }
-    if pts.len() > max_pts {
+    if given.len() > MAX_POINTS {
         return Err(rt_err(format!("{class}:{name} called with too many points")));
+    }
+    // Keys clamped together keep the value of the largest written one (REE
+    // audio_attenuation "three past 180 180=0.2", "two negatives 0=0.2").
+    given.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(given.len());
+    for (_, k, v) in given {
+        match pts.iter_mut().find(|p| p.0 == k) {
+            Some(p) => p.1 = v,
+            None => pts.push((k, v)),
+        }
     }
     pts.sort_by(|a, b| a.0.total_cmp(&b.0));
     // Into the instance (saved with the place, replicated), without a
@@ -2404,14 +2693,17 @@ fn set_curve(lua: &Lua, r: Ref, class: &str, name: &str, args: &MultiValue) -> m
 
 /// World frame an emitter / listener sounds from (PositionType Parent or
 /// Instance → PositionInstance): a part, attachment, camera or model.
-fn node_frame(lua: &Lua, r: Ref) -> mlua::Result<Option<Xform>> {
+/// `by_parent`: the parent's frame whatever PositionType says, as
+/// GetAudibilityFor reads it (REE audio_attenuation "instance spot next
+/// frame 0.4", "instance nil next frame 0.4").
+fn node_frame(lua: &Lua, r: Ref, by_parent: bool) -> mlua::Result<Option<Xform>> {
     let target = {
         let w = world(lua)?;
         let d = w.d();
         if !in_dm(d, r) {
             return Ok(None);
         }
-        if pe(d, r, "PositionType", 0) == 1 {
+        if !by_parent && pe(d, r, "PositionType", 0) == 1 {
             pref(d, r, "PositionInstance")
         } else {
             d.dom.get_by_ref(r).map(|i| i.parent()).filter(|p| !p.is_none())
@@ -2450,6 +2742,39 @@ fn angle_between(a: glam::Vec3, b: glam::Vec3) -> f32 {
     a.dot(b).clamp(-1.0, 1.0).acos().to_degrees()
 }
 
+/// GetAudibilityFor's emitter / listener frames as the frame's audio step
+/// sees them: the first read after a physics step takes them and they hold
+/// until the next Stepped (`audio_new_step`) — REE audio_attenuation "[0]
+/// moved to 20, same frame 0.4", "phases write 40 0.2 | heartbeat 0.2 |
+/// render 0.2 | stepped 0.1".
+#[derive(Default)]
+pub struct AudioFrames(rustc_hash::FxHashMap<Ref, Option<Xform>>);
+
+/// A physics step begins: the audio frames are read again.
+pub fn audio_new_step(lua: &Lua) {
+    if let Some(mut f) = lua.app_data_mut::<AudioFrames>() {
+        f.0.clear();
+    }
+}
+
+fn step_frame(lua: &Lua, r: Ref) -> mlua::Result<Option<Xform>> {
+    // (out of the DataModel answers at once: "emitter in a parentless part 0")
+    if !in_dm(world(lua)?.d(), r) {
+        return Ok(None);
+    }
+    if let Some(f) = lua.app_data_ref::<AudioFrames>().and_then(|f| f.0.get(&r).cloned()) {
+        return Ok(f);
+    }
+    let f = node_frame(lua, r, true)?;
+    if lua.app_data_ref::<AudioFrames>().is_none() {
+        lua.set_app_data(AudioFrames::default());
+    }
+    if let Some(mut c) = lua.app_data_mut::<AudioFrames>() {
+        c.0.insert(r, f.clone());
+    }
+    Ok(f)
+}
+
 /// GetAudibilityFor: emitter distance·angle curves × listener distance·angle
 /// curves (empty listener curves are 1), 0 across interaction groups or
 /// when either has no position.
@@ -2461,7 +2786,7 @@ fn audibility(lua: &Lua, em: Ref, li: Ref) -> mlua::Result<f32> {
     if ge != gl {
         return Ok(0.0);
     }
-    let (Some(fe), Some(fl)) = (node_frame(lua, em)?, node_frame(lua, li)?) else {
+    let (Some(fe), Some(fl)) = (step_frame(lua, em)?, step_frame(lua, li)?) else {
         return Ok(0.0);
     };
     let delta = fl.pos - fe.pos;
@@ -2731,11 +3056,32 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             refresh(lua, true)?;
         }
     }
-    // Scheduled Play / Stop (atTime on the mixer clock).
-    let due: Vec<Action> = {
+    // Drain deferred Wire Connected / WiringChanged events from previous frame's moves/writes.
+    let (later_conn, later_apart) = {
         let mut m = media(lua)?;
-        m.mixer_time += dt;
-        let t = m.mixer_time;
+        (std::mem::take(&mut m.later_connected), std::mem::take(&mut m.later_apart))
+    };
+    for wr in later_conn {
+        if world(lua)?.d().exists(wr) {
+            let mut w = world(lua)?;
+            w.fire(wr, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+            w.fire(wr, "Changed:Connected", vec![]);
+        }
+    }
+    for (node, pin, wr, other) in later_apart {
+        if world(lua)?.d().exists(node) && world(lua)?.d().exists(wr) {
+            let wv = inst_value(lua, wr)?;
+            let ov = inst_value(lua, other)?;
+            let pv = Value::String(lua.create_string(&pin)?);
+            world(lua)?.fire(node, "WiringChanged", vec![Value::Boolean(false), pv, wv, ov]);
+        }
+    }
+    // Scheduled Play / Stop (atTime on the mixer clock).
+    let due: Vec<Action> = if media(lua)?.actions.is_empty() {
+        Vec::new()
+    } else {
+        let t = mixer_now(lua)?;
+        let mut m = media(lua)?;
         let (due, keep): (Vec<Action>, Vec<Action>) = std::mem::take(&mut m.actions).into_iter().partition(|a| a.at <= t);
         m.actions = keep;
         due
@@ -3064,11 +3410,15 @@ fn advance_players(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     }
     for r in ended {
-        // IsPlaying goes false with no Changed signal (Studio).
+        // IsPlaying goes false with its Changed, then Ended (REE
+        // audio_player "A.Changed IsPlaying", "A.Ended n=0").
         let mut w = world(lua)?;
         if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
             i.properties.insert(ustr("IsPlaying"), Variant::Bool(false));
         }
+        w.dm().mark_prop(r, ustr("IsPlaying"));
+        w.fire(r, "Changed", vec![Value::String(lua.create_string("IsPlaying")?)]);
+        w.fire(r, "Changed:IsPlaying", vec![]);
         w.fire(r, "Ended", vec![]);
     }
     for r in looped {
@@ -3412,7 +3762,7 @@ fn frame_cached(ctx: &mut Ctx, r: Ref) -> mlua::Result<Option<Xform>> {
     if let Some(f) = ctx.frames.get(&r) {
         return Ok(*f);
     }
-    let f = node_frame(ctx.lua, r)?;
+    let f = node_frame(ctx.lua, r, false)?;
     ctx.frames.insert(r, f);
     Ok(f)
 }
@@ -3785,7 +4135,10 @@ mod asset_tests {
         "#,
             12,
         );
-        for want in ["template true 0.1", "clone false 0", "parented true 0.1 true", "ended 1 false"] {
+        // (the template's own load takes a frame; the clone shares it and is
+        // ready as it comes in: REE audio_player "parented: ready false",
+        // "with a Sound holding it: ready true")
+        for want in ["template false 0", "clone false 0", "parented true 0.1 true", "ended 1 false"] {
             assert!(out.iter().any(|l| l == want), "{want:?} not in {out:?}");
         }
         assert!(!out.iter().any(|l| l.starts_with("ended 2")), "{out:?}");

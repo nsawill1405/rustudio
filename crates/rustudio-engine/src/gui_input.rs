@@ -2276,6 +2276,9 @@ impl Gui {
                     self.walk_vf_meta.clear();
                     self.walk_reads.clear();
                     self.walk_kids.clear();
+                    self.auto_bases.clear();
+                    self.laid_sizes.clear();
+                    self.carries.clear();
                     // Its old entries make way for what this walk writes.
                     for r in self.layout_from.remove(&g).unwrap_or_default() {
                         if r != g {

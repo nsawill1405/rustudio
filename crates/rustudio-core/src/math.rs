@@ -319,7 +319,7 @@ pub mod cf32 {
                 b'Y' => y,
                 _ => z,
             };
-            elementary(axis, angle.sin(), angle.cos())
+            elementary(axis, crate::crt32::sin(angle), crate::crt32::cos(angle))
         };
         let axes = order.as_bytes();
         let product = sparse_mul(&sparse_mul(&factor(axes[0]), &factor(axes[1])), &factor(axes[2]));
@@ -327,78 +327,79 @@ pub mod cf32 {
     }
 
     pub fn to_euler(order: &str, r: &Rot) -> (f32, f32, f32) {
+        use crate::crt32::{asin, atan2};
         let (half, lock) = (std::f64::consts::FRAC_PI_2 as f32, 0.9999996_f32);
         match order {
             "XYZ" => {
                 let m = r[0][2];
                 if m < lock {
                     if m > -lock {
-                        ((-r[1][2]).atan2(r[2][2]), m.asin(), (-r[0][1]).atan2(r[0][0]))
+                        (atan2(-r[1][2], r[2][2]), asin(m), atan2(-r[0][1], r[0][0]))
                     } else {
-                        (-r[1][0].atan2(r[1][1]), -half, 0.0)
+                        (-atan2(r[1][0], r[1][1]), -half, 0.0)
                     }
                 } else {
-                    (r[1][0].atan2(r[1][1]), half, 0.0)
+                    (atan2(r[1][0], r[1][1]), half, 0.0)
                 }
             }
             "YXZ" => {
                 let m = r[1][2];
                 if m < lock {
                     if m > -lock {
-                        ((-m).asin(), r[0][2].atan2(r[2][2]), r[1][0].atan2(r[1][1]))
+                        (asin(-m), atan2(r[0][2], r[2][2]), atan2(r[1][0], r[1][1]))
                     } else {
-                        (half, r[0][1].atan2(r[0][0]), 0.0)
+                        (half, atan2(r[0][1], r[0][0]), 0.0)
                     }
                 } else {
-                    (-half, (-r[0][1]).atan2(r[0][0]), 0.0)
+                    (-half, atan2(-r[0][1], r[0][0]), 0.0)
                 }
             }
             "ZXY" => {
                 let m = r[2][1];
                 if m < lock {
                     if m > -lock {
-                        (m.asin(), (-r[2][0]).atan2(r[2][2]), (-r[0][1]).atan2(r[1][1]))
+                        (asin(m), atan2(-r[2][0], r[2][2]), atan2(-r[0][1], r[1][1]))
                     } else {
-                        (-half, 0.0, -r[0][2].atan2(r[0][0]))
+                        (-half, 0.0, -atan2(r[0][2], r[0][0]))
                     }
                 } else {
-                    (half, 0.0, r[0][2].atan2(r[0][0]))
+                    (half, 0.0, atan2(r[0][2], r[0][0]))
                 }
             }
             "XZY" => {
                 let m = r[0][1];
                 if m < lock {
                     if m > -lock {
-                        (r[2][1].atan2(r[1][1]), r[0][2].atan2(r[0][0]), (-m).asin())
+                        (atan2(r[2][1], r[1][1]), atan2(r[0][2], r[0][0]), asin(-m))
                     } else {
-                        (r[2][0].atan2(r[2][2]), 0.0, half)
+                        (atan2(r[2][0], r[2][2]), 0.0, half)
                     }
                 } else {
-                    ((-r[2][0]).atan2(r[2][2]), 0.0, -half)
+                    (atan2(-r[2][0], r[2][2]), 0.0, -half)
                 }
             }
             "YZX" => {
                 let m = r[1][0];
                 if m < lock {
                     if m > -lock {
-                        ((-r[1][2]).atan2(r[1][1]), (-r[2][0]).atan2(r[0][0]), m.asin())
+                        (atan2(-r[1][2], r[1][1]), atan2(-r[2][0], r[0][0]), asin(m))
                     } else {
-                        (0.0, -r[2][1].atan2(r[2][2]), -half)
+                        (0.0, -atan2(r[2][1], r[2][2]), -half)
                     }
                 } else {
-                    (0.0, r[2][1].atan2(r[2][2]), half)
+                    (0.0, atan2(r[2][1], r[2][2]), half)
                 }
             }
             _ => {
                 let m = r[2][0];
                 if m < lock {
                     if m > -lock {
-                        (r[2][1].atan2(r[2][2]), (-m).asin(), r[1][0].atan2(r[0][0]))
+                        (atan2(r[2][1], r[2][2]), asin(-m), atan2(r[1][0], r[0][0]))
                     } else {
-                        (0.0, half, -r[0][1].atan2(r[0][2]))
+                        (0.0, half, -atan2(r[0][1], r[0][2]))
                     }
                 } else {
-                    (0.0, -half, (-r[0][1]).atan2(-r[0][2]))
+                    (0.0, -half, atan2(-r[0][1], -r[0][2]))
                 }
             }
         }
@@ -406,7 +407,7 @@ pub mod cf32 {
 
     pub fn from_axis_angle(axis: V3, angle: f32) -> Rot {
         let [x, y, z] = unit3(axis);
-        let (s, c) = (angle.sin(), angle.cos());
+        let (s, c) = (crate::crt32::sin(angle), crate::crt32::cos(angle));
         let t = 1.0 - c;
         let (xx, yy, zz) = (x * x, y * y, z * z);
         let (xy, xz, yz) = (x * y, x * z, y * z);
@@ -420,7 +421,7 @@ pub mod cf32 {
 
     pub fn to_axis_angle(r: &Rot) -> (V3, f32) {
         let cos = (0.5 * (((r[0][0] + r[1][1]) + r[2][2]) - 1.0)).clamp(-1.0, 1.0);
-        let angle = cos.acos();
+        let angle = crate::crt32::acos(cos);
         if angle == 0.0 {
             return ([1.0, 0.0, 0.0], 0.0);
         }
@@ -580,10 +581,10 @@ pub mod cf32 {
             return rot_from_quat(blend.map(|v| v * k));
         }
         let sin_omega = (1.0 - c * c).sqrt();
-        let omega = c.acos();
+        let omega = crate::crt32::acos(c);
         let k = 1.0 / sin_omega;
-        let w0 = ((1.0 - t) * omega).sin() * k;
-        let w1 = (t * omega).sin() * k;
+        let w0 = crate::crt32::sin((1.0 - t) * omega) * k;
+        let w1 = crate::crt32::sin(t * omega) * k;
         rot_from_quat([0, 1, 2, 3].map(|i| q0[i] * w0 + q1[i] * w1))
     }
 
@@ -710,7 +711,8 @@ pub mod cf32 {
     pub(crate) fn sines_deg(deg: Vec3) -> (f32, f32, f32, f32, f32, f32) {
         let rad = |a: f32| a * std::f32::consts::PI / 180.0;
         let (x, y, z) = (rad(deg.x), rad(deg.y), rad(deg.z));
-        (x.sin(), x.cos(), y.sin(), y.cos(), z.sin(), z.cos())
+        let (s, c) = (crate::crt32::sin, crate::crt32::cos);
+        (s(x), c(x), s(y), c(y), s(z), c(z))
     }
 
     /// `parent:Inverse() * world` in Roblox f32 evaluation order (adapted from

@@ -22,6 +22,12 @@ macro_rules! ukey {
 #[doc(hidden)]
 pub use rbx_dom_weak as __rbx;
 
+/// Whether `RUSTUDIO_DETERMINISTIC=1` is set: fixed Play seeds, creation-order
+/// ids and no settings files (docs/DEVELOPING.md). Read once.
+pub fn deterministic() -> bool {
+    rbx_dom_weak::deterministic()
+}
+
 pub mod beta;
 pub mod grass_stream;
 pub mod motion_trace;
@@ -78,6 +84,7 @@ pub mod api;
 pub mod api_stubs;
 pub mod telemetry;
 pub mod math;
+pub mod crt32;
 pub mod mech;
 pub mod mesh;
 pub mod body;

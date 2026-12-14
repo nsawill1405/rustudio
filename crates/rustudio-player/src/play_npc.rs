@@ -44,6 +44,13 @@ pub(crate) struct Npc {
     had_neck: bool,
     /// Cached `(torso, head, joint)` for O(1) per-frame `RequiresNeck` check.
     neck_joint: Option<(Ref, Ref, Ref)>,
+    /// Whether this NPC has ever been seen alive (`Health > 0`) on a step.
+    lived: bool,
+    /// Not stepped yet since it was taken up new (its birth step: the
+    /// RunningNoPhysics to Running it says then).
+    born: bool,
+    /// Sliding 2-frame window `[prev, cur]` of `Health > 0` for `BreakJointsOnDeath`.
+    healthy: [bool; 2],
     parts: Vec<Ref>,
     /// was read from changed (`Npcs::journal`).
     view: Option<NpcView>,
@@ -88,6 +95,7 @@ struct NpcView {
     applied_freefall: Option<(rapier3d::prelude::RigidBodyHandle, bool)>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum NpcEvent {
     Prop(Ref, &'static str),
     State(Ref, State, State),
@@ -108,6 +116,12 @@ pub(crate) struct Npcs {
     pub(super) client_events: Vec<NpcEvent>,
     /// Pending `Humanoid:ChangeState(s)` requests for server NPCs.
     pub(super) forced: rustc_hash::FxHashMap<Ref, String>,
+    /// Dead ones asked another state, by the state, until the scan takes
+    /// them up again in it.
+    pub(super) revived: rustc_hash::FxHashMap<Ref, State>,
+    /// Dead ones at no Health asked another state this frame: Dead again
+    /// the next, from that state.
+    pub(super) redie: Vec<(Ref, State)>,
     /// Per-NPC disabled HumanoidStateType names (`Humanoid:SetStateEnabled`).
     pub(super) states_off: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashSet<String>>,
     /// Descendant of a driven model → (the model, whether it is a BasePart).
@@ -142,12 +156,14 @@ impl Npcs {
         self.by_model.get(&model).map(|n| n.hum.state)
     }
 
-    /// Each driven (or dead) NPC Humanoid's state name (GetState).
+    /// Each driven (or dead, or revived) NPC Humanoid's state name (GetState).
     pub fn states(&self) -> impl Iterator<Item = (Ref, &'static str)> + '_ {
         self.by_model
             .values()
             .map(|n| (n.humanoid, n.hum.state.enum_name()))
             .chain(self.dead.iter().map(|&h| (h, State::Dead.enum_name())))
+            .chain(self.revived.iter().map(|(&h, st)| (h, st.enum_name())))
+            .chain(self.redie.iter().map(|&(h, st)| (h, st.enum_name())))
     }
 }
 
@@ -178,7 +194,15 @@ impl Game {
             Some(cands)
         });
         let by_model = self.play.as_ref().map(|s| &s.npcs.by_model);
+        let dead = self.play.as_ref().map(|s| &s.npcs.dead);
+        // (and one the engine's own step killed before the NPC simulation
+        // took it up: born at 0 and seen alive)
+        let engine_states = self.play.as_ref().and_then(|s| s.server.as_ref()?.world.as_ref()).map(|w| &w.humanoid_states);
         let drivable = |h: Ref| -> Option<(Ref, Ref, Ref)> {
+            // (a dead one stays Dead, healed too, until asked another state)
+            if dead.is_some_and(|d| d.contains(&h)) || engine_states.is_some_and(|st| st.get(&h) == Some(&"Dead")) {
+                return None;
+            }
             let model = doc.dom.get_by_ref(h)?.parent();
             if mine.contains(&model) || !doc.class_of(model).is_some_and(|c| c == "Model") {
                 return None;
@@ -187,13 +211,10 @@ impl Game {
             if !doc.class_of(root).is_some_and(|c| doc::is_a(&c, "BasePart")) {
                 return None;
             }
-            let health = match doc.prop(h, "Health") {
-                Some(Variant::Float32(h)) => h,
-                _ => 100.0,
-            };
-            // (Health_XML is how files store it.)
+            // (one at 0 Health from the start is born and lives on: REE
+            // server/humanoid_death "born at 0 free")
             let anchored = matches!(doc.prop(root, "Anchored"), Some(Variant::Bool(true)));
-            if health <= 0.0 || anchored {
+            if anchored {
                 return None;
             }
             // Only disqualify when the root or core torso is anchored (not an
@@ -288,6 +309,7 @@ impl Game {
             }
             let r6 = self.doc.find_named(model, "UpperTorso").is_none();
             let shape = hum_shape(&self.doc, model, 0.0);
+            let revived = self.play.as_mut().and_then(|s| s.npcs.revived.remove(&humanoid));
             let npc = Npc {
                 humanoid,
                 root,
@@ -295,16 +317,25 @@ impl Game {
                 rig_key,
                 r6,
                 shape,
-                hum: Humanoid { state: State::Freefall, bal_p: rustudio_physics::humanoid::BAL_P_FREEFALL, ..Default::default() },
+                hum: match revived {
+                    Some(state) => Humanoid { state, ..Default::default() },
+                    // (born RunningNoPhysics, read as Running: REE server/
+                    // humanoid_states "birth free", "before the first step")
+                    None => Humanoid { state: State::Running, ..Default::default() },
+                },
+                born: revived.is_none(),
                 had_floor: false,
                 floor_part: None,
                 transforms: Default::default(),
-                last_speed: -1.0,
+                // (born or revived Running, it has said so)
+                last_speed: if revived.is_none_or(|st| st == State::Running) { 0.0 } else { -1.0 },
                 last_root: None,
                 floor_material: mech::MATERIAL_AIR,
                 jump: false,
                 had_neck: false,
                 neck_joint: None,
+                lived: false,
+                healthy: [false, false],
                 parts: parts.clone(),
                 view: None,
                 rest: None,
@@ -357,18 +388,98 @@ impl Game {
 
     /// stepHumanoid for every other Humanoid (the player's: `hum_pre`).
     pub(super) fn npc_pre(&mut self, dt: f32) {
+        let mut gone_npcs: Vec<Ref> = Vec::new();
         {
             let Some(s) = self.play.as_mut() else { return };
-            // Drop dead NPC tracking once the Humanoid is destroyed or revived.
-            s.npcs.dead.retain(|&h| {
-                self.doc.exists(h)
-                    && match self.doc.prop_key(h, rustudio_core::ukey!("Health")) {
-                        Some(Variant::Float32(v)) => v <= 0.0,
-                        Some(Variant::Float64(v)) => v <= 0.0,
-                        _ => false,
+            // Drop dead NPC tracking once the Humanoid is destroyed. A dead
+            // one healed stays Dead until it is asked another state (REE
+            // server/humanoid_states "Dead, healed, to Running").
+            s.npcs.dead.retain(|&h| self.doc.exists(h));
+            // (one that left the Workspace is taken up anew as it comes back,
+            // a new rig: REE server/humanoid_states "out and in again")
+            let left = s.server.as_mut().and_then(|x| x.world.as_mut()).map(|w| std::mem::take(&mut w.hums_left)).unwrap_or_default();
+            if !left.is_empty() {
+                // (a dead one too: back in, it starts over as Running and
+                // dies again at 0, REE server/humanoid_death "dead, out and in")
+                s.npcs.dead.retain(|h| !left.contains(h));
+                let models: Vec<Ref> = s.npcs.by_model.iter().filter(|(_, n)| left.contains(&n.humanoid)).map(|(&m, _)| m).collect();
+                if !models.is_empty() {
+                    s.npcs.scan_in = 0;
+                }
+                gone_npcs.extend(models);
+            }
+            // A dead one asked another state leaves Dead for it, at its
+            // Health (REE server/humanoid_states "Dead to Running": at 0 it
+            // dies again the frame after; "Dead, healed, to GettingUp": it
+            // goes on from there). Dead asked again is nothing.
+            for (h, from) in std::mem::take(&mut s.npcs.redie) {
+                if self.doc.exists(h) && s.npcs.dead.insert(h) {
+                    s.npcs.events.push(NpcEvent::State(h, from, State::Dead));
+                }
+            }
+            if !s.npcs.forced.is_empty() && !s.npcs.dead.is_empty() {
+                let doc = &self.doc;
+                let npcs = &mut s.npcs;
+                let asked: Vec<(Ref, State)> = npcs
+                    .forced
+                    .iter()
+                    .filter(|(h, _)| npcs.dead.contains(h))
+                    .filter_map(|(&h, to)| {
+                        let to = match to.as_str() {
+                            "RunningNoPhysics" | "StrafingNoPhysics" => "Running",
+                            other => other,
+                        };
+                        Some((h, State::from_name(to).filter(|&st| st != State::Dead)?))
+                    })
+                    .collect();
+                npcs.forced.retain(|h, _| !npcs.dead.contains(h));
+                for (h, to) in asked {
+                    npcs.dead.remove(&h);
+                    npcs.events.push(NpcEvent::State(h, State::Dead, to));
+                    let alive = match doc.prop(h, "Health") {
+                        Some(Variant::Float32(v)) => v > 0.0,
+                        Some(Variant::Float64(v)) => v > 0.0,
+                        _ => true,
+                    };
+                    if alive {
+                        // (taken up again the frame after, in that state)
+                        npcs.revived.insert(h, to);
+                        npcs.scan_in = 1;
+                    } else {
+                        npcs.redie.push((h, to));
                     }
-            });
+                }
+            }
             s.physics.prune_humanoids(&self.doc);
+        }
+        // A dead one healed or hurt below 0 and not asked another state goes
+        // back to no Health (REE server/humanoid_death "dead, healed":
+        // Changed Health 0, no Died again; "dead, hurt": -10 to 0).
+        let healed: Vec<Ref> = self.play.as_ref().map_or_else(Vec::new, |s| {
+            s.npcs
+                .dead
+                .iter()
+                .copied()
+                .filter(|&h| match self.doc.prop_key(h, rustudio_core::ukey!("Health")) {
+                    Some(Variant::Float32(v)) => v != 0.0,
+                    Some(Variant::Float64(v)) => v != 0.0,
+                    _ => false,
+                })
+                .collect()
+        });
+        if !healed.is_empty() {
+            self.with_side(Side::Server, |rt, _, _| {
+                for &h in &healed {
+                    rt.apply_prop(h, "Health", Variant::Float32(0.0));
+                }
+                rt.dispatch();
+            });
+            for h in healed {
+                self.record(RepOp::Prop(h, "Health".into()));
+            }
+        }
+        for model in gone_npcs {
+            self.npc_remove(model);
         }
         self.npc_journal();
         {
@@ -447,17 +558,37 @@ impl Game {
                 None
             };
             let has_neck = found_neck.is_some();
-            let lost_neck = if let Some(n) = self.play.as_mut().and_then(|s| s.npcs.by_model.get_mut(&model)) {
+            let (lost_neck, lived, was_healthy) = if let Some(n) = self.play.as_mut().and_then(|s| s.npcs.by_model.get_mut(&model)) {
                 let lost = requires_neck && n.had_neck && !has_neck;
                 n.had_neck = has_neck;
                 n.neck_joint = found_neck;
-                lost
+                if health > 0.0 {
+                    n.lived = true;
+                }
+                let prev_healthy = n.healthy[1];
+                n.healthy = [prev_healthy, health > 0.0];
+                (lost, n.lived, prev_healthy)
             } else {
-                false
+                (false, false, false)
             };
-            if (health <= 0.0 || lost_neck) && !dead_disabled {
-                self.kill_npc(humanoid);
-                continue;
+            // (or a script's Health write above 0 saw it alive: REE
+            // server/humanoid_death "50 and 0 before the first step")
+            let lived = lived
+                || (health <= 0.0
+                    && self
+                        .with_side(Side::Server, |rt, _, _| rustudio_engine::runtime::domains::anim::humanoid_lived(&rt.lua, humanoid))
+                        .unwrap_or(false));
+            if ((lived && health <= 0.0) || lost_neck) && !dead_disabled {
+                // (one asked another state in the frame it dies goes there
+                // first, and dies the frame after: REE server/humanoid_states
+                // "and killed")
+                let asked_first = self.play.as_mut().is_some_and(|s| {
+                    !s.npcs.dead.contains(&humanoid) && s.npcs.forced.get(&humanoid).is_some_and(|to| to != "Dead")
+                });
+                if !asked_first {
+                    self.kill_npc(humanoid, was_healthy);
+                    continue;
+                }
             }
             if matches!(
                 self.doc.dom.get_by_ref(root).and_then(|i| i.properties.get(&rustudio_core::ukey!("Anchored"))),
@@ -631,6 +762,7 @@ impl Game {
         // Humanoids whose Jump latch the state machine used up this frame.
         let mut jump_spent: Vec<Ref> = Vec::new();
         let mut sit_spent: Vec<Ref> = Vec::new();
+        let mut ps_spent: Vec<Ref> = Vec::new();
         for (model, humanoid, root, root_xf, root_v, root_w, floor, floor_reused) in sensed.into_iter().flatten() {
             let h_props = self.doc.dom.get_by_ref(humanoid).map(|i| &i.properties);
             let f = |name: rbx_dom_weak::Ustr, d: f32| match h_props.and_then(|p| p.get(&name)) {
@@ -700,8 +832,13 @@ impl Game {
                 sit_spent.push(humanoid);
                 s.npcs.events.push(NpcEvent::Prop(humanoid, "Sit"));
             }
+            let unstand_jump = jump && platform && n.hum.state == State::PlatformStanding;
+            if unstand_jump {
+                ps_spent.push(humanoid);
+                s.npcs.events.push(NpcEvent::Prop(humanoid, "PlatformStand"));
+            }
             let sit_eff = sit && !unseat_jump && !is_off("Seated");
-            let platform_eff = platform && !is_off("PlatformStanding");
+            let platform_eff = platform && !unstand_jump && !is_off("PlatformStanding");
             let (in_water, submerged) = if is_off("Swimming") {
                 (false, false)
             } else {
@@ -750,17 +887,24 @@ impl Game {
                 no_neck: false,
             };
             let mut want_die = false;
+            let dead = s.npcs.dead.contains(&humanoid);
             let change = if let Some(req) = forced {
                 let norm = match req.as_str() {
                     "RunningNoPhysics" | "StrafingNoPhysics" => "Running",
                     other => other,
                 };
+                // (Dead asked kills one whose Dead is switched off too; a dead
+                // one asked another state leaves Dead for it, and dies again
+                // while its Health is 0: REE server/humanoid_states "to Dead,
+                // switched off", "Dead to Running")
                 if norm == "Dead" {
-                    if !is_off("Dead") {
-                        want_die = true;
-                    }
+                    want_die = !dead;
                     None
                 } else if let Some(to) = State::from_name(norm) {
+                    if dead {
+                        s.npcs.dead.remove(&humanoid);
+                        n.hum.state = State::Dead;
+                    }
                     n.hum.force_state(to, &inp)
                 } else {
                     None
@@ -770,14 +914,32 @@ impl Game {
             } else {
                 n.hum.frame_enabled(&inp, |st| !is_off(st.enum_name())).changed
             };
+            // (a new rig's first step with nothing else to do: from
+            // RunningNoPhysics, where it was born, to Running; `NpcEvent::State`
+            // with Running both ways says so)
+            if std::mem::take(&mut n.born) && change.is_none() && n.hum.state == State::Running && !want_die {
+                s.npcs.events.push(NpcEvent::State(humanoid, State::Running, State::Running));
+            }
             if want_die {
-                self.kill_npc(humanoid);
+                let was_healthy = n.healthy[1];
+                self.kill_npc(humanoid, was_healthy);
                 continue;
             }
-            // Humanoid.Jump is a latch, not a held input: Studio clears it to
-            // false as the jump starts (Jumping), transitions into Freefall, or
-            // lands (Landed).
-            if jump_prop && matches!(change, Some((_, State::Jumping | State::Landed | State::Freefall))) {
+            // (leaving Seated clears Sit, leaving PlatformStanding clears
+            // PlatformStand, a request's way out too; Sit and PlatformStand
+            // set together seat it first: REE server/humanoid_states "Sit and
+            // PlatformStand", "PlatformStand, then Sit", "PlatformStand, asked
+            // Running", "Seated, asked Physics")
+            if matches!(change, Some((State::Seated, _))) && sit && !unseat_jump {
+                sit_spent.push(humanoid);
+                s.npcs.events.push(NpcEvent::Prop(humanoid, "Sit"));
+            }
+            if matches!(change, Some((State::PlatformStanding, _))) && platform && !unstand_jump {
+                ps_spent.push(humanoid);
+                s.npcs.events.push(NpcEvent::Prop(humanoid, "PlatformStand"));
+            }
+            // Humanoid.Jump is a latch cleared on any state transition.
+            if jump_prop && change.is_some() {
                 jump_spent.push(humanoid);
                 s.npcs.events.push(NpcEvent::Prop(humanoid, "Jump"));
             }
@@ -873,6 +1035,13 @@ impl Game {
             }
             self.doc.mark_prop(humanoid, ustr("Sit"));
             self.record(RepOp::Prop(humanoid, "Sit".into()));
+        }
+        for humanoid in ps_spent {
+            if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
+                inst.properties.insert(ustr("PlatformStand"), Variant::Bool(false));
+            }
+            self.doc.mark_prop(humanoid, ustr("PlatformStand"));
+            self.record(RepOp::Prop(humanoid, "PlatformStand".into()));
         }
     }
 

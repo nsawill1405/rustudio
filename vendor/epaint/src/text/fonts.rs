@@ -1178,7 +1178,11 @@ impl GalleyCache {
         pixels_per_point: f32,
         allow_split_paragraphs: bool,
     ) -> (u64, Arc<Galley>) {
-        if job.wrap.max_width.is_finite() {
+        // rustudio: a Studio text job (a GUI object's text) wraps where Roblox
+        // does, at the whole device px its box holds (gui_walk.rs `wrap_width`):
+        // its width is kept as given.
+        let studio = job.sections.iter().any(|s| s.format.studio_text_size.is_some());
+        if job.wrap.max_width.is_finite() && !studio {
             // Protect against rounding errors in egui layout code.
 
             // Say the user asks to wrap at width 200.0.

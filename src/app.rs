@@ -969,7 +969,7 @@ impl RustudioApp {
         if !unseen_crashes.is_empty()
             && crate::layout_store::enabled(&ed.harness)
             && !ed.harness.run.no_ui
-            && std::env::var_os("RUSTUDIO_DETERMINISTIC").is_none()
+            && !rustudio_core::deterministic()
         {
             ed.ui.debug_report.note_unseen_crashes(unseen_crashes);
         }
@@ -5668,7 +5668,9 @@ impl eframe::App for RustudioApp {
             }
             self.egui_ctx = Some(ctx_clone);
         }
+        crate::present_trace::mark("ui0");
         self.frame(ui);
+        crate::present_trace::mark("ui1");
     }
 }
 
@@ -6221,7 +6223,9 @@ impl RustudioApp {
                 *ed.harness.run.play_game_time.get_or_insert(0.0) += step;
             }
             let _p = rustudio_core::bench::scope("play_tick");
+            crate::present_trace::mark("sim0");
             ed.play_tick(&ctx, step);
+            crate::present_trace::mark("sim1");
         }
         self.watchdog.stage("Play tick", "plugins");
         if ctx.input(|i| i.viewport().visible() != Some(false)) {

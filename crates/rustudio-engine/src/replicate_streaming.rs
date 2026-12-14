@@ -657,7 +657,7 @@ impl Streaming {
     pub fn changed(&mut self, d: &Document, ops: &[RepOp]) {
         for op in ops {
             match op {
-                RepOp::Parent(r) => {
+                RepOp::Parent(r) | RepOp::ParentTo(r, ..) => {
                     if let Some(&index) = self.indices.get(r) {
                         if let Some(parent) = self.nodes[index].parent {
                             let new_parent = d.dom.get_by_ref(*r).map_or(Ref::none(), |i| i.parent());

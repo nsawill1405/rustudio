@@ -532,6 +532,60 @@ pub struct TextFormat {
     /// instead of filled (a `UIStroke` on text; see [`GlyphOutline`]).
     #[cfg_attr(feature = "serde", serde(default))]
     pub outline: Option<GlyphOutline>,
+
+    /// rustudio: the application's glyph advances for a
+    /// [`Self::studio_text_size`] section (see [`StudioAdvance`]). Without it
+    /// each advance is FreeType's, rounded to a whole device px on its own.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub studio_advance: Option<StudioAdvance>,
+}
+
+/// rustudio: one shaped glyph of a [`TextFormat::studio_text_size`] section,
+/// as a [`StudioAdvance`] sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct StudioGlyph {
+    /// The glyph's `hmtx` advance, in font units.
+    pub nominal: i32,
+    /// Its advance as shaped (`hmtx` plus GPOS / `kern`), in font units.
+    pub shaped: i32,
+    /// The face's FreeType 16.16 scale at the section's size, in device px
+    /// (`FontFace::studio_y_scale`).
+    pub scale: i64,
+    pub units_per_em: i32,
+}
+
+/// rustudio: works out a [`StudioGlyph`]'s advance in device px. The `i64`
+/// is state the function keeps for the whole layout job (each job starts
+/// it at 0 and passes it through every section, row and paragraph in
+/// order), so an advance can depend on the glyphs before it.
+#[derive(Clone, Copy)]
+pub struct StudioAdvance(pub fn(&StudioGlyph, &mut i64) -> f32);
+
+impl StudioAdvance {
+    #[inline]
+    fn key(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl PartialEq for StudioAdvance {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl core::hash::Hash for StudioAdvance {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
+}
+
+impl std::fmt::Debug for StudioAdvance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StudioAdvance({:#x})", self.key())
+    }
 }
 
 impl Default for TextFormat {
@@ -551,6 +605,7 @@ impl Default for TextFormat {
             valign: Align::BOTTOM,
             studio_text_size: None,
             outline: None,
+            studio_advance: None,
         }
     }
 }
@@ -601,6 +656,7 @@ impl core::hash::Hash for TextFormat {
             valign,
             studio_text_size,
             outline,
+            studio_advance,
         } = self;
         font_id.hash(state);
         emath::OrderedFloat(*extra_letter_spacing).hash(state);
@@ -617,6 +673,7 @@ impl core::hash::Hash for TextFormat {
         valign.hash(state);
         studio_text_size.map(emath::OrderedFloat).hash(state);
         outline.hash(state);
+        studio_advance.hash(state);
     }
 }
 

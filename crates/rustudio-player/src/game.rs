@@ -23,6 +23,11 @@ pub struct Game {
     pub phys: crate::keys::PhysicalKeys,
     pub fullscreen: bool,
     pub keep_game_settings: bool,
+    /// Whether Play puts Roblox's default player scripts (PlayerModule,
+    /// PlayerScriptsLoader, RbxCharacterSounds) in StarterPlayerScripts, as
+    /// Studio does. The REE parity harness runs without them, as REE's
+    /// captures do (loopback/clients_private "PlayerScripts={}").
+    pub default_player_scripts: bool,
     pub log_cleared: bool,
     pub log_drained: usize,
     pub viewport_drawn: bool,
@@ -363,6 +368,13 @@ impl Game {
             }
             d.flags.gamepad = true;
         }
+        // (a client with no screen at all, a headless one, is Small: REE
+        // readonly_properties "service GuiService.ViewportDisplaySize
+        // EnumItem(Enum.DisplaySize.Small)", style_queries "device ...
+        // Enum.DisplaySize.Small" on a headless playing client)
+        if self.device.is_none() && !self.viewport_rect.is_positive() {
+            d.display_size = DisplaySize::Small;
+        }
         d
     }
 
@@ -438,6 +450,7 @@ impl Game {
             phys: Default::default(),
             fullscreen: false,
             keep_game_settings: true,
+            default_player_scripts: true,
             log_cleared: false,
             log_drained: 0,
             viewport_drawn: false,

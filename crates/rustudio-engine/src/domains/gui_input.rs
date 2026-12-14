@@ -371,6 +371,7 @@ const LUA_PROPS: &[(&str, &str)] = &[
     ("GuiService", "ViewportSizeInMM"),
     ("GuiService", "IsWindows"),
     ("UserInputService", "OnScreenKeyboardPosition"),
+    ("UserInputService", "ModalEnabled"),
     ("UserInputService", "OnScreenKeyboardSize"),
     ("UserInputService", "UserHeadCFrame"),
     ("GuiObject", "GuiState"),
@@ -429,6 +430,8 @@ const LUA_WRITES: &[(&str, &str)] = &[
     ("TextBox", "SelectionStart"),
     ("GuiService", "SelectedObject"),
     ("GuiService", "SelectedCoreObject"),
+    ("UserInputService", "ModalEnabled"),
+    ("StyleRule", "Priority"),
     ("GuiService", "CoreGuiNavigationEnabled"),
     ("GuiService", "SendCoreUiNotification"),
     ("GuiObject", "InputSink"),
@@ -541,6 +544,11 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     // Here rather than in gui_input.luau: a game's marquee polls it on
     // 277 labels every 0.5 s.)
     if key == "TextFits" && matches!(class, "TextLabel" | "TextButton" | "TextBox") {
+        // A play server measures no text and answers false (REE gui_server);
+        // Studio's edit DataModel, on the server side too, measures it.
+        if world(lua).is_ok_and(|w| w.side == crate::runtime::Side::Server && w.mode != RunMode::Edit) {
+            return Ok(Some(Value::Boolean(false)));
+        }
         let drawn = world(lua)?.input.gui_layout.get(&r).and_then(|b| b.text.filter(|t| !(t[0] < 0.0)).map(|_| b.text_fits));
         if let Some(fits) = drawn {
             return Ok(Some(Value::Boolean(fits)));
@@ -598,6 +606,43 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         };
         if let Some(n) = n {
             store_prop(lua, r, key, Variant::Float32((n as f32).clamp(0.0, 1.0)))?;
+            lua.remove_app_data::<EditStepCache>();
+            return Ok(true);
+        }
+    }
+    // Ranges a numeric write is clamped to (REE api_747 "ranges",
+    // "ranges-2d": TimeScale -1 -> 0, 7 -> 1; Brightness 1e9 -> 10000;
+    // FlipbookSizeY 100000 -> 64; Rate -5 stays).
+    let range = match key {
+        "TimeScale" if rustudio_core::doc::is_a(class, "ParticleEmitter") || class == "ParticleEmitter2D" => Some((0.0, 1.0, false)),
+        "Blend" if class == "ParticleEmitter2D" => Some((0.0, 1.0, false)),
+        "Brightness" if class == "ParticleEmitter2D" => Some((0.0, 10000.0, false)),
+        "FlipbookSizeX" | "FlipbookSizeY" if class == "ParticleEmitter2D" => Some((1.0, 64.0, true)),
+        _ => None,
+    };
+    if let Some((lo, hi, int)) = range {
+        let n = match value {
+            Value::Integer(i) => Some(*i as f64),
+            Value::Number(n) => Some(*n),
+            _ => None,
+        };
+        if let Some(n) = n {
+            let v = if int {
+                Variant::Int32(crate::runtime::roblox_i32(n).clamp(lo as i32, hi as i32))
+            } else {
+                Variant::Float32((n as f32).clamp(lo as f32, hi as f32))
+            };
+            store_prop(lua, r, key, v)?;
+            lua.remove_app_data::<EditStepCache>();
+            return Ok(true);
+        }
+    }
+    // (each end of an InputBinding's Deadzone within [0, 1]: REE api_747
+    // "ranges-deadzone ... NumberRange.new(2, 3) -> 1 1", "(-3, 0.5) -> 0 0.5")
+    if key == "Deadzone" && class == "InputBinding" {
+        if let Ok(Variant::NumberRange(nr)) = lua_to_variant(key, value, VariantType::NumberRange, None, None) {
+            let v = rbx_dom_weak::types::NumberRange::new(nr.min.clamp(0.0, 1.0), nr.max.clamp(0.0, 1.0));
+            store_prop(lua, r, key, Variant::NumberRange(v))?;
             lua.remove_app_data::<EditStepCache>();
             return Ok(true);
         }
@@ -824,10 +869,26 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     // class_signals({classes}): (added, removing) signals on game for the
-    // instances of those classes only (runtime::class_signals).
+    // instances of those classes only, and the watch's id
+    // (runtime::class_signals).
     g.set(
         "class_signals",
         lua.create_function(|lua, classes: Vec<String>| crate::runtime::class_signals(lua, classes))?,
+    )?;
+    // take_class_events(id): the watch's fires still queued, taken out of the
+    // queue: { {added, instance}, … } (runtime::take_class_events).
+    g.set(
+        "take_class_events",
+        lua.create_function(|lua, id: usize| {
+            let out = lua.create_table()?;
+            for (added, inst) in crate::runtime::take_class_events(lua, id)? {
+                let e = lua.create_table()?;
+                e.raw_set(1, added)?;
+                e.raw_set(2, inst)?;
+                out.raw_push(e)?;
+            }
+            Ok(out)
+        })?,
     )?;
     // drop_gone(t, …): removes from each table the entries keyed by an
     // Instance that no longer exists (gui_input.luau prune), without a Lua
@@ -947,6 +1008,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, ()| Ok(world(lua).is_ok_and(|w| w.mode == RunMode::Edit)))?,
     )?;
     g.set(
+        "is_play",
+        lua.create_function(|lua, ()| Ok(world(lua).is_ok_and(|w| w.mode == RunMode::Play)))?,
+    )?;
+    g.set(
         "topbar_inset",
         lua.create_function(|lua, ()| {
             let w = world(lua)?;
@@ -1008,6 +1073,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let w = world(lua)?;
             let v = w.input.view_size;
             Ok((v[0], v[1], w.input.mouse_xy[0], w.input.mouse_xy[1]))
+        })?,
+    )?;
+    // The screen ScreenGuis lay out on (`runtime::ext::layout_screen`).
+    g.set(
+        "screen",
+        lua.create_function(|lua, ()| {
+            let w = world(lua)?;
+            let [x, y] = crate::runtime::ext::layout_screen(&w);
+            Ok((x, y))
         })?,
     )?;
     g.set(
@@ -1124,6 +1198,25 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         Value::Boolean(b.text_fits),
                     ])
                 }
+                None => MultiValue::new(),
+            })
+        })?,
+    )?;
+    // A UIGridLayout's AbsoluteCellSize (unscaled) and AbsoluteCellCount as a
+    // script reads them now: cell w, cell h, count x, count y, or nothing
+    // for a grid outside a GuiBase2d (`runtime::ext::layout_box_now`).
+    g.set(
+        "grid_now",
+        lua.create_function(|lua, inst: Value| {
+            let r = opt_inst(&inst).ok_or_else(|| rt_err("Instance expected"))?;
+            let b = {
+                let mut w = world(lua)?;
+                let d = w.d();
+                let in_gui = d.dom.get_by_ref(r).and_then(|i| d.class_of(i.parent())).is_some_and(|c| rustudio_core::doc::is_a(&c, "GuiBase2d"));
+                if in_gui { crate::runtime::ext::layout_box_now(&mut w, r) } else { None }
+            };
+            Ok(match b.and_then(|b| b.window.zip(b.canvas)) {
+                Some((cell, count)) => MultiValue::from_iter(cell.into_iter().chain(count).map(|v| Value::Number(v as f64))),
                 None => MultiValue::new(),
             })
         })?,
@@ -1355,13 +1448,21 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "style_member_kind",
         lua.create_function(|_, (class, prop): (String, String)| {
+            // (a name scripts cannot use is none: Studio 0.747,
+            // instance_api_texts "styled Part Origin error GetStyled(): No
+            // such property named `Origin`")
+            if crate::runtime::prop_hidden_from_scripts(&class, &prop) {
+                return Ok(false);
+            }
             let is_prop = rustudio_core::api::get()
                 .and_then(|a| a.lookup(&class, &prop))
                 .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property)
                 || rustudio_core::doc::db()
                     .classes
                     .get(class.as_str())
-                    .is_some_and(|c| c.properties.contains_key(prop.as_str()));
+                    .is_some_and(|c| c.properties.contains_key(prop.as_str()))
+                || crate::runtime::stubs::lookup(&class, &prop)
+                    .is_some_and(|s| s.kind == rustudio_core::api::Kind::Property);
             Ok(is_prop)
         })?,
     )?;
@@ -1381,6 +1482,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "style_f32",
         lua.create_function(|_, n: f64| Ok((n as f32) as f64))?,
     )?;
+    super::style_wire::install(lua, &g)?;
     // Casts and clamps a StyleRule property value to the target property's Roblox type
     // (adapted from roblox-engine-emulator src/styles/cast.rs).
     // Returns (ok, canon_or_err, val):
@@ -1531,7 +1633,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 VariantType::String => {
                     let text = match &val {
                         Value::String(s) => Some(s.to_str()?.to_string()),
-                        Value::Number(n) => Some(style_format_number_text(*n)),
+                        Value::Number(n) => Some(crate::runtime::cast_number_text(*n)),
                         Value::Integer(n) => Some(n.to_string()),
                         Value::Boolean(b) => Some(if *b { "true" } else { "false" }.to_string()),
                         _ => {
@@ -1688,6 +1790,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             signal(lua, r, &format!("StyledProp:{canon}"))
         })?,
     )?;
+    g.set("watched_style_props", lua.create_function(|lua, inst: Value| {
+        let Some(r) = opt_inst(&inst) else { return Ok(None) };
+        let props = crate::runtime::watched_style_props(lua, r)?;
+        if props.is_empty() { return Ok(None) }
+        lua.create_sequence_from(props).map(Some)
+    })?)?;
     // The StyleLinks that apply this restyle, as `{ link, sheet, root, covered }`:
     // a link with a StyleSheet, a Parent and in the DataModel. `covered` when
     // another link to the same sheet styles the same root (earlier in the
@@ -1702,27 +1810,55 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 let d = w.d();
                 let dm = d.dom.root_ref();
                 let k_sheet = rbx_dom_weak::ustr("StyleSheet");
-                let live: Vec<(Ref, Ref, Ref)> = list
+                let mut live: Vec<(Ref, Ref, Ref, usize)> = list
                     .iter()
                     .filter_map(opt_inst)
                     .filter_map(|link| {
                         let inst = d.dom.get_by_ref(link)?;
+                        let root = inst.parent();
+                        // Only a parent's first StyleLink child styles; the
+                        // rest do nothing, even when the first has no sheet
+                        // (Studio 0.747, REE style_reach and style_cascade "links").
+                        let first = d.dom.get_by_ref(root)?.children().iter().copied().find(|&c| {
+                            d.dom.get_by_ref(c).is_some_and(|i| i.class.as_str() == "StyleLink")
+                        });
+                        if first != Some(link) {
+                            return None;
+                        }
                         let sheet = match inst.properties.get(&k_sheet) {
                             Some(Variant::Ref(s)) if d.dom.get_by_ref(*s).is_some() => *s,
                             _ => return None,
                         };
-                        let root = inst.parent();
-                        (root.is_some() && d.is_ancestor(dm, link) && d.is_ancestor(dm, sheet))
-                            .then_some((link, sheet, root))
+                        // The sheet can live in storage. Its link must be in a
+                        // styling tree (Studio's service-scope measurements).
+                        let mut top = root;
+                        let mut depth = 0;
+                        while top != dm {
+                            depth += 1;
+                            let node = d.dom.get_by_ref(top)?;
+                            if node.parent() == dm {
+                                if !matches!(node.class.as_str(), "Workspace" | "Players" | "StarterGui" | "Lighting" | "CoreGui")
+                                    && !rustudio_core::doc::is_a(&node.class, "PluginGui")
+                                {
+                                    return None;
+                                }
+                                break;
+                            }
+                            top = node.parent();
+                        }
+                        d.is_ancestor(dm, sheet).then_some((link, sheet, root, depth))
                     })
                     .collect();
+                // Shallower links first: each instance takes the values of
+                // the nearest link above it only (step_styles' merge).
+                live.sort_by_key(|&(_, _, _, depth)| depth);
                 let mut roots: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashSet<Ref>> = Default::default();
-                for &(_, sheet, root) in &live {
+                for &(_, sheet, root, _) in &live {
                     roots.entry(sheet).or_default().insert(root);
                 }
                 let mut seen: rustc_hash::FxHashSet<(Ref, Ref)> = Default::default();
                 live.into_iter()
-                    .map(|(link, sheet, root)| {
+                    .map(|(link, sheet, root, _)| {
                         let same_root = !seen.insert((sheet, root));
                         let set = &roots[&sheet];
                         let mut covered = same_root;
@@ -1803,7 +1939,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "style_sync_overlay",
         lua.create_function(
             |lua,
-             (set_insts, set_keys, set_vals, del_insts, del_keys): (
+             (set_insts, set_keys, set_vals, del_insts, del_keys, hosts): (
+                Option<Table>,
                 Option<Table>,
                 Option<Table>,
                 Option<Table>,
@@ -1813,9 +1950,31 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 let mut sets: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = Vec::new();
                 let mut dels: Vec<(Ref, Option<rbx_dom_weak::Ustr>)> = Vec::new();
                 let mut marks: Vec<rustudio_core::doc::Mark> = Vec::new();
+                let mut modifiers = Vec::new();
                 let doc_id = {
                     let w = world(lua)?;
                     let d = w.d();
+                    if let Some(hosts) = hosts {
+                        for pair in hosts.pairs::<Value, Table>() {
+                            let (host, map) = pair?;
+                            let Some(r) = opt_inst(&host) else { continue };
+                            let mut components = Vec::new();
+                            for pair in map.pairs::<mlua::String, Value>() {
+                                let (key, v) = pair?;
+                                if !key.as_bytes().contains(&b'#') {
+                                    // (with its instance: Play's presentation
+                                    // mirror holds no detached instance)
+                                    if let Some(component) = opt_inst(&v) {
+                                        if let Some(inst) = d.dom.get_by_ref(component) {
+                                            components.push((component, inst.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                            modifiers.push((r, components));
+                            marks.push(rustudio_core::doc::Mark::Tree(r));
+                        }
+                    }
                     if let (Some(insts), Some(keys), Some(vals)) = (set_insts, set_keys, set_vals) {
                         let n = insts.raw_len();
                         sets.reserve(n);
@@ -1881,8 +2040,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     }
                     d.id
                 };
-                if !sets.is_empty() || !dels.is_empty() {
-                    crate::gui::update_styled_props(doc_id, &sets, &dels);
+                if !sets.is_empty() || !dels.is_empty() || !modifiers.is_empty() {
+                    crate::gui::update_styled_props(doc_id, &sets, &dels, modifiers);
                     if let Ok(mut w) = world(lua) {
                         crate::runtime::ext::note_styled_marks(&mut w, &marks);
                     }
@@ -2198,6 +2357,18 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, v: Value| {
             let Some(r) = opt_inst(&v) else { return Ok(false) };
             Ok(world(lua)?.destroyed.contains(&r))
+        })?,
+    )?;
+    // The size a play server's last frame's layout gave a GUI (0, 0 for one
+    // in a tree no script read; `runtime::server_gui`).
+    g.set(
+        "server_laid_size",
+        lua.create_function(|lua, v: Value| {
+            let s = match opt_inst(&v) {
+                Some(r) => crate::runtime::server_gui::laid_size(&*world(lua)?, r),
+                None => [0.0; 2],
+            };
+            Ok(Value::UserData(lua.create_userdata(LVector2(glam::Vec2::new(s[0], s[1])))?))
         })?,
     )?;
     g.set(
@@ -2986,6 +3157,19 @@ pub fn flush_style_signals(lua: &Lua) {
         }
     }
 }
+/// A rule's tables that came in from the server (`style_wire`): the
+/// client's working tables follow them and its sheets restyle.
+pub fn style_rule_arrived(lua: &Lua, r: Ref) {
+    let Ok(m) = module(lua) else { return };
+    let Ok(f) = m.get::<Function>("style_rule_arrived") else { return };
+    let Ok(rule) = inst_value(lua, r) else { return };
+    if let Err(e) = f.call::<()>(rule) {
+        if let Ok(mut w) = world(lua) {
+            w.output.push((rustudio_core::log::Level::Error, format!("gui_input style_rule_arrived: {}", error_message(&e))));
+        }
+    }
+}
+
 thread_local! {
     static DISABLE_STUDIO_PROMPT_UI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -3259,16 +3443,6 @@ fn style_format_g6(v: f64) -> String {
     }
 }
 
-fn style_format_number_text(v: f64) -> String {
-    if !v.is_finite() {
-        return format!("{v}");
-    }
-    if v == 0.0 {
-        return "0".to_string();
-    }
-    format!("{v}")
-}
-
 #[cfg(test)]
 mod prompt_ui_tests {
     use super::*;
@@ -3284,7 +3458,9 @@ mod prompt_ui_tests {
         let flags = rustudio_core::client_flags::Flags::parse(overrides).unwrap();
         let rules = rt.lua.create_function(move |lua, ()| prompt_rules(lua, Some(&flags))).unwrap();
         module(&rt.lua).unwrap().set("prompt_rules", rules).unwrap();
-        let (p, a, b): (Value, Value, Value) = security::with_main_identity(&rt.lua, security::COMMAND, || {
+        // (CoreScript identity: the command bar holds no WritePlayer to make
+        // Players, REE identity_four)
+        let (p, a, b): (Value, Value, Value) = security::with_main_identity(&rt.lua, security::CORE, || {
             rt.lua.load(r#"
                 local function actor(name)
                     local player = Instance.new("Player")

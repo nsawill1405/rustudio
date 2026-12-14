@@ -4,6 +4,13 @@
 // Player ping refresh in the transport statistics path, Studio 0.750.
 pub const PLAYER_PING_INTERVAL_S: f64 = 0.5;
 
+// The times os.date converts (Studio's C runtime gmtime: from 12 hours before
+// 1970 to 3000-12-31 23:59:59 UTC); outside them it gives nil. REE
+// tools/parity/expected/buffer_vector_time.txt ("-86400 nil", "253402300799
+// nil") and datetime.txt (-1 is 1969), Studio 0.747.
+pub const OS_DATE_MIN_TIME: f64 = -43_200.0;
+pub const OS_DATE_MAX_TIME: f64 = 32_535_215_999.0;
+
 // GCJob::updateReplicationFocusTracking, Studio 0.750.
 pub const STREAM_FOCUS_LIMIT: f32 = 1_000_000.0;
 // Workspace radius validators, Studio 0.750.
@@ -391,7 +398,18 @@ pub const PLAY_JOIN_DELAY_S: f64 = 0.077; // Play: server game time before the l
 pub const CHARACTER_STEP_HEIGHT: f32 = 1.1; // ledges the character walks up (estimated)
 pub const MAX_SLOPE_DEG: f32 = 89.0; // Humanoid.MaxSlopeAngle default
 pub const PLAYER_NAME: &str = "Player"; // offline Studio names the Play player "Player" (seen in an offline Studio)
-pub const NO_SPAWN_HEIGHT: f32 = 10.0; // capsule centre when there is no SpawnLocation (estimated)
+pub const NO_SPAWN_BASE_Y: f32 = 100.0; // with no SpawnLocation a character's spawn point is (0, 100, 0) (REE server.luau Place, measured 0.747: loopback/character_r15 "root at 0.000 103.010")
+pub const SPAWN_LIFT: f32 = 0.01; // a spawned character's lowest point is this far above its spawn point (REE server.luau Place, measured 0.747: character_spawn, character_placement)
+pub const R15_SPAWN_HEIGHT: f32 = 3.0000112056732178; // the default R15 body's root above its lowest point as a server places it (measured 0.747 at spawns of 0, 10, 50, 100, 500 and none: REE server.luau R15_HEIGHT); another model's from its parts' boxes
+// With the web unreachable (RUSTUDIO_OFFLINE=1), as a Roblox 0.747 server and
+// client measured with every web request sent to a closed port (REE
+// loopback/character_appearance_offline, character_join; server.luau
+// R.AppearanceWait): a load that takes the avatar's appearance waits for the
+// avatar request to fail, then the character comes as a blank R15
+// description in the classic colours.
+pub const NO_WEB_JOIN_APPEARANCE_FRAMES: u8 = 128; // a joining player's character: CharacterAdded this many frames after PlayerAdded (127 to 129 measured)
+pub const NO_WEB_LOAD_APPEARANCE_FRAMES: u32 = 121; // LoadCharacter / LoadCharacterAsync: CharacterAdded this many frames after the call (121 to 122 measured)
+pub const NO_WEB_REQUEST_S: f64 = 2.0; // a web read fails this long after it was made (GroupService:GetGroupInfoAsync, Players:GetHumanoidDescriptionFromUserIdAsync: 2.0 s measured)
 /// StarterPlayer property → the Player property each joining player gets (Roblox docs, StarterPlayer).
 pub const STARTER_PLAYER_TO_PLAYER: &[(&str, &str)] = &[
     ("CameraMaxZoomDistance", "CameraMaxZoomDistance"),
@@ -410,7 +428,8 @@ pub const STARTER_PLAYER_TO_PLAYER: &[(&str, &str)] = &[
 pub const JUMP_TAKEOFF_FACTOR: f32 = 1.06; // Humanoid jump: commanded speed (JumpPower, or √(2gh)/1.06) leaves at 1.06× (Studio, constant .rdata Studio); Studio: 7.27 studs at JumpPower 50, 28.86 at 100
 pub const JUMP_SPEED_MAX: f32 = 1000.0; // JumpHeight's commanded speed is clamped to [0, 1000] (Studio, .rdata Studio)
 pub const POINTER_ACTION_WHEEL_PER_NOTCH: f32 = 0.5; // UserInputService.PointerAction's wheel per notch (a MouseWheel InputObject's Position.Z is 1): Studio's camera, which zooms by PointerAction, went 12.5 → 23.375 → 14.917 → 19.146 studs for one Qt wheel event of −3 / +2 / −1 notches, the ZoomController step for 0.5 per notch; Roblox: "On Windows, wheel delta = 0.5 for PointerAction but 1 for InputObjects" (devforum 3505033)
-pub const CAMERA_TYPE_CUSTOM: u32 = 5; // Enum.CameraType.Custom: a joining client's camera
+pub const CAMERA_TYPE_CUSTOM: u32 = 5; // Enum.CameraType.Custom: a client's camera from its first character on
+pub const CAMERA_TYPE_FIXED: u32 = 0; // Enum.CameraType.Fixed: a joining client's camera until its first character (REE loopback camera_spawn "start: Fixed nil", then "+0 CameraType Custom")
 pub const CHARACTER_SKIN: [u8; 3] = [245, 205, 48]; // head and arms: Studio's offline Play character (offline Studio: Head / RightUpperArm.Color)
 pub const CHARACTER_SHIRT: [u8; 3] = [13, 105, 172]; // torso (offline Studio: UpperTorso / LowerTorso.Color)
 pub const CHARACTER_PANTS: [u8; 3] = [164, 189, 71]; // legs (offline Studio: RightUpperLeg / LeftLowerLeg.Color)
@@ -546,6 +565,18 @@ pub const PHYSICS_CARRY_MAX_STEPS: f32 = 3.99999;
 pub const PHYSICS_LENGTH_UNIT: f32 = 5.0; // rapier length scale in studs (sleep thresholds, contact tolerances) (estimated)
 pub const MAX_FRAME_DT: f32 = 1.0 / 15.0; // Play's game step per frame at most (Studio 0.746: PreAnimation dt and DistributedGameTime stop at 0.0667 s however long the frame; waits keep wall time)
 pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at most this long for the gameplay step in flight before it shows the last frame again: a Roblox frame draws the state its own DataModel step left; the bound is one MAX_FRAME_DT (estimated: a step this slow is a hitch either way)
+// Wayland frame pacing (src/present_pacing.rs, native_loop.rs): with the
+// compositor's presentation clock, a frame may begin before the one before it
+// is shown, and each refresh starts one frame timed to be ready this far into
+// the refresh. Measured on niri at 165 Hz (RX 7700S): niri latches a commit
+// ~0.5 ms after the vblank and frames of 5 ms ran every other refresh with
+// winit's 1 (103 fps against 201 offscreen).
+pub const PRESENT_FRAMES_IN_FLIGHT: u8 = 2; // frame callbacks a window may wait on before its next redraw (winit upstream: 1)
+pub const PRESENT_READY_PHASE: f32 = 0.5; // a paced frame aims to be ready this fraction of the refresh after a vblank: half a refresh of slack either way for frame-time jitter (estimated)
+pub const PRESENT_GPU_MARGIN_MS: f32 = 1.0; // GPU work assumed after a frame's present returns (measured: submit to GPU done p90 0.5-1.3 ms in the synthetic scenes)
+pub const PRESENT_CHAIN_SAMPLES: usize = 32; // recent frames whose redraw time estimates the next one
+pub const PRESENT_CHAIN_QUANTILE: f32 = 0.75; // the estimate is this quantile of them (estimated)
+pub const PRESENT_SLOT_EARLY_MS: f32 = 0.5; // a redraw this close to its frame start runs at once instead of waiting for it (timer wakeups and a new vblank report move the start by less) (estimated)
 pub const SCRIPT_FRAME_BUDGET_MS: f64 = 6.0; // per side: waiting scripts past this resume next frame (estimated)
 // Replication apply budget (apply_budget.rs), Roblox's client packet budget
 // [verified: matches Roblox, with its DFInt defaults named below; its
@@ -845,8 +876,8 @@ pub fn service_class_for_name(name: &str) -> Option<&'static str> {
 
 // GUI (gui.rs)
 pub const GUI_TOP_INSET: f32 = 58.0; // GuiService:GetGuiInset() in Studio's Play (Studio, 863x675 view): ScreenGuis without IgnoreGuiInset start this far down
-pub const GUI_TOPBAR_LEFT: f32 = 72.0; // GuiService.TopbarInset.Min.X with Roblox's chat off: the free top-bar area starts past the Roblox button (ScreenSideOffset 16 in, TopBarButtonHeight 44 wide) and TopBarPadding 12
-pub const GUI_TOPBAR_LEFT_CHAT: f32 = 128.0; // ... with the chat button (TopBarPadding 12 + 44) before it; a ScreenGui with ScreenInsets TopbarSafeInsets (TopbarPlus) is the TopbarInset rect: it starts here and is GUI_TOP_INSET tall
+pub const GUI_TOPBAR_LEFT: f32 = 120.0; // GuiService.TopbarInset.Min.X with Roblox's chat off: the free top-bar area starts past Roblox's buttons (Studio 0.747, REE tools/parity/expected/topbar_inset.txt "chat off TopbarInset 120,0,1280,58")
+pub const GUI_TOPBAR_LEFT_CHAT: f32 = 164.0; // ... with the chat button before it (topbar_inset.txt "start TopbarInset 164,0,1280,58"); a ScreenGui with ScreenInsets TopbarSafeInsets (TopbarPlus) is the TopbarInset rect: it starts here and is GUI_TOP_INSET tall
 /// GuiService.TopbarInset's left edge: where the top bar's free area starts
 /// past Roblox's buttons, with or without the chat button.
 pub fn gui_topbar_left(chat: bool) -> f32 {
@@ -897,7 +928,7 @@ pub const QUERY_GRID_CELL: f32 = 16.0; // studs: spatial grid cell for Raycast /
 pub const QUERY_GRID_MAX_CELLS: usize = 512; // parts spanning more cells than this are always tested
 pub const QUERY_GRID_SCAN_CELLS: usize = 4096; // queries covering more cells than this scan every part
 pub const MODEL_PART_LISTS: usize = 32; // models whose BasePart lists PivotTo / GetBoundingBox keep at once (chosen: a cache bound, no behaviour)
-pub const HANDLER_SPARE_THREADS: usize = 32; // finished signal-handler threads kept for reuse (chosen: a cache bound, no behaviour)
+pub const HANDLER_SPARE_THREADS: usize = 32; // finished BindToRenderStep threads kept for reuse (chosen: a cache bound, no behaviour)
 pub const TELEPORT_MIN_STUDS: f32 = 0.5; // a script moving the HumanoidRootPart further than this teleports the character (estimated)
 
 /// Studio 0.750 textured mesh panels ignore image alpha at 0.01, blend at 0.010001.

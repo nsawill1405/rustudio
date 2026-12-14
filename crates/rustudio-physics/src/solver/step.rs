@@ -72,6 +72,9 @@ pub struct StudioSolver {
     /// Calls of `step` (harness skips count here, not in `ticks`).
     calls: u64,
     queue: Vec<LevelChange>,
+    /// Rate increases awaiting the last phase already integrated by a
+    /// coarse NextGen solve. These reuse the normal generation-checked queue.
+    deferred_levels: Vec<(u8, LevelChange)>,
     /// Assembly sleep (sleep.rs, SLEEP.md).
     pub sleep: super::sleep::SleepStage,
     /// Part serials (DOM order at load, then creation order) and each collider's: the
@@ -113,6 +116,7 @@ impl StudioSolver {
             ticks: 0,
             calls: 0,
             queue: Vec::new(),
+            deferred_levels: Vec::new(),
             sleep: Default::default(),
             part_serial: Default::default(),
             prim_id: Default::default(),
@@ -818,10 +822,17 @@ impl StudioSolver {
     /// connector, so the outcome does not depend on the split. Returns the rows.
     fn solve_islands(&mut self, h: f32, gravity: Vec3, phase: u8) -> usize {
         if self.path == SolverKind::StudioNextGen {
+            self.deferred_levels.retain(|&(last, change)| {
+                if phase != last {
+                    return true;
+                }
+                self.queue.push(change);
+                false
+            });
             let mut n = 0;
             for i in 0..self.islands.len() {
                 if self.islands.due[i] {
-                    n += self.solve_island_primal(i, h, gravity);
+                    n += self.solve_island_primal(i, h, gravity, phase);
                 }
             }
             return n;
@@ -969,11 +980,15 @@ impl StudioSolver {
         }
     }
 
-    fn solve_island_primal(&mut self, i: usize, h: f32, gravity: Vec3) -> usize {
+    fn solve_island_primal(&mut self, i: usize, tick: f32, gravity: Vec3, phase: u8) -> usize {
+        // The scheduler visits a slower island only on its due tick. Forces,
+        // rows and pose integration must cover the whole interval on that tick.
+        let level = self.islands.level[i];
+        let h = tick * f32::from(level);
         let island = &self.islands.order[self.islands.start[i] as usize..self.islands.start[i + 1] as usize];
         self.local.set(&self.bodies, island);
         self.rows.clear();
-        external(island, &mut self.bodies, h, gravity);
+        external(island, &mut self.bodies, tick, level, gravity);
         rows::build_contact_rows_primal(i, &self.islands, &mut self.contacts, &self.bodies, &self.local, &self.cfg, h, &mut self.rows);
         rows::build_joint_rows_primal(i, &self.islands, &self.joints, &self.bodies, &self.local, &self.cfg, h, &mut self.rows);
         self.sys.assemble(island, &self.bodies, &self.rows, h);
@@ -984,9 +999,38 @@ impl StudioSolver {
             let w = self.bodies.angvel[s];
             let com = self.bodies.com[s] + self.bodies.linvel[s] * h;
             let r = Quat::from_scaled_axis(w * h) * self.bodies.rot[s];
+            let pos = com - r * self.bodies.local_com[s];
+            let (idx, gen) = self.bodies.handle[s].into_raw_parts();
+            let p = &mut self.bodies.persist[idx as usize];
+            p.span = (level > 1 && self.env_phase.is_none()).then(|| SolveSpan {
+                from_pos: self.bodies.pos[s],
+                from_rot: self.bodies.rot[s],
+                to_pos: pos,
+                to_rot: r,
+                level,
+                tick: self.ticks.saturating_sub(1),
+            });
+            p.debounce = (p.debounce - i32::from(p.level)).max(0);
+            if p.level != level && !p.pending {
+                p.pending = true;
+                self.queue.push(LevelChange { idx, gen, ty: 1, level });
+            }
+            if self.cfg.max_level > 1 {
+                let slot0 = box_level(&self.bodies, s, self.bodies.linvel[s], w, &self.cfg);
+                if let Some(next) = arbiter(&mut self.bodies.persist[idx as usize], slot0, phase, &self.cfg) {
+                    let change = LevelChange { idx, gen, ty: 3, level: next };
+                    if next < level {
+                        // This solve advanced translation through all `level`
+                        // ticks. A finer solve inside it would count time twice.
+                        self.deferred_levels.push((phase + level - 1, change));
+                    } else {
+                        self.queue.push(change);
+                    }
+                }
+            }
             self.bodies.com[s] = com;
             self.bodies.rot[s] = r;
-            self.bodies.pos[s] = com - r * self.bodies.local_com[s];
+            self.bodies.pos[s] = pos;
             self.bodies.flags[s] |= flag::DIRTY;
         }
         self.local.unset(island);
@@ -1743,14 +1787,21 @@ fn kinematic(bodies: &mut BodySet, h: f32) {
 }
 
 /// Next-gen path stand-in for the external forces (ITER owns it).
-fn external(island: &[u32], bodies: &mut BodySet, h: f32, gravity: Vec3) {
+fn external(island: &[u32], bodies: &mut BodySet, tick: f32, level: u8, gravity: Vec3) {
+    let h = tick * f32::from(level);
     for &s in island {
         let s = s as usize;
         if bodies.flags[s] & flag::DYNAMIC == 0 {
             continue;
         }
-        let a = gravity * bodies.gravity_scale[s] + bodies.force[s] * bodies.inv_mass[s];
-        bodies.linvel[s] += a * h;
+        // After a rate increase the first gravity impulse still spans the
+        // previous stride. Translation uses the new one (Studio 0.749 free
+        // body measurements, roblox-engine-emulator physics clock).
+        let p = &mut bodies.persist[bodies.handle[s].into_raw_parts().0 as usize];
+        let gravity_dt = tick * f32::from(level.max(p.last_stride));
+        p.last_stride = level;
+        let force = bodies.force[s] * bodies.inv_mass[s];
+        bodies.linvel[s] += gravity * bodies.gravity_scale[s] * gravity_dt + force * h;
         bodies.angvel[s] += bodies.inv_inertia_world[s] * bodies.torque[s] * h;
     }
 }

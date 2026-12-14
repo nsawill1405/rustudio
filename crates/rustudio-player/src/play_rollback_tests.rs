@@ -725,9 +725,18 @@ fn multi_frame_latency_rollback_resimulation_and_speculative_recycling() {
         r#"
             local rs = game:GetService("RunService")
             rs:SetPredictionMode(workspace.SimVal, Enum.PredictionMode.On)
+            -- (an Animator steps a rig with a joint to pose)
+            local function rig()
+                local m = Instance.new("Model", workspace)
+                local base, limb = Instance.new("Part", m), Instance.new("Part", m)
+                base.Anchored = true
+                local joint = Instance.new("Motor6D", base)
+                joint.Part0, joint.Part1 = base, limb
+                return m
+            end
             -- This unpredicted, local track must not count replay as
             -- three additional live frames or emit a future marker.
-            local model = Instance.new("Model", workspace)
+            local model = rig()
             local animator = Instance.new("Animator", Instance.new("AnimationController", model))
             local seq = Instance.new("KeyframeSequence")
             for _, t in {0, 7 / 60, 1} do
@@ -744,7 +753,7 @@ fn multi_frame_latency_rollback_resimulation_and_speculative_recycling() {
             _G.hits = 0
             _G.clip:GetMarkerReachedSignal("Future"):Connect(function() _G.hits += 1 end)
             _G.clip:Play(0)
-            local predicted = Instance.new("Animator", Instance.new("AnimationController", Instance.new("Model", workspace)))
+            local predicted = Instance.new("Animator", Instance.new("AnimationController", rig()))
             rs:SetPredictionMode(predicted, Enum.PredictionMode.On)
             local frame = Instance.new("Keyframe", seq)
             frame.Time = 4.5 / 60
@@ -832,7 +841,13 @@ fn delayed_retime_replays_fixed_binds_without_rewinding_live_edits() {
     run(&mut game, Side::Client, &format!("_G.trigger = {trigger}"));
     run(&mut game, Side::Client, r#"
         local rs = game:GetService("RunService")
-        local animator = Instance.new("Animator", Instance.new("AnimationController", Instance.new("Model", workspace)))
+        -- (an Animator steps a rig with a joint to pose)
+        local model = Instance.new("Model", workspace)
+        local base, limb = Instance.new("Part", model), Instance.new("Part", model)
+        base.Anchored = true
+        local joint = Instance.new("Motor6D", base)
+        joint.Part0, joint.Part1 = base, limb
+        local animator = Instance.new("Animator", Instance.new("AnimationController", model))
         rs:SetPredictionMode(animator, Enum.PredictionMode.On)
         rs:SetPredictionMode(workspace.Score, Enum.PredictionMode.On)
         local seq = Instance.new("KeyframeSequence")

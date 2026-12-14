@@ -17,7 +17,7 @@ use crate::{
 
 use super::{
     ByteRangeExt as _, FontsImpl, Galley, Glyph, GlyphOutline, LayoutJob, LayoutSection,
-    PlacedRow, Row, RowVisuals, VariationCoords,
+    PlacedRow, Row, RowVisuals, StudioAdvance, StudioGlyph, VariationCoords,
     font::{Font, FontFace, ShapedGlyph},
 };
 
@@ -153,6 +153,7 @@ fn shape_sections(fonts: &mut FontsImpl, pixels_per_point: f32, job: &LayoutJob)
     let mut paragraphs = vec![Paragraph::from_section_index(0)];
     let mut shape_buffer = fonts.take_shape_buffer();
     let mut seen_alpha = false;
+    let mut studio_pen = 0i64;
     for (section_index, section) in job.sections.iter().enumerate() {
         let mut font = fonts.font(&section.format.font_id.family);
         shape_buffer = layout_section(
@@ -164,6 +165,7 @@ fn shape_sections(fonts: &mut FontsImpl, pixels_per_point: f32, job: &LayoutJob)
             section,
             &mut paragraphs,
             &mut seen_alpha,
+            &mut studio_pen,
         );
     }
     fonts.return_shape_buffer(shape_buffer);
@@ -270,6 +272,7 @@ pub(crate) fn layout_shaped(
                 job.wrap.max_width,
                 justify_row,
                 keep_trailing,
+                trim_soft_wrap_ws,
             );
         }
     }
@@ -300,6 +303,11 @@ struct ShapingContext {
     bidi_run: u32,
     /// rustudio: the section's [`TextFormat::outline`].
     outline: Option<GlyphOutline>,
+    /// rustudio: the section's [`TextFormat::studio_advance`].
+    studio_advance: Option<StudioAdvance>,
+    /// rustudio: the [`StudioAdvance`] state of the job, carried from
+    /// section to section (`shape_sections`).
+    studio_pen: i64,
 }
 
 impl ShapingContext {
@@ -325,6 +333,24 @@ impl ShapingContext {
             first_vertex: 0,
             bidi_level: self.bidi_level,
             bidi_run: self.bidi_run,
+        }
+    }
+
+    /// rustudio: a Studio glyph's advance in device px: the section's
+    /// [`TextFormat::studio_advance`], else FreeType's (`scale` is the
+    /// face's `studio_y_scale`) rounded alone.
+    fn studio_px(&mut self, nominal: i32, shaped: i32, scale: i64, units_per_em: i32) -> f32 {
+        match self.studio_advance {
+            Some(advance) => (advance.0)(
+                &StudioGlyph {
+                    nominal,
+                    shaped,
+                    scale,
+                    units_per_em,
+                },
+                &mut self.studio_pen,
+            ),
+            None => FontFace::studio_advance_px(shaped, scale),
         }
     }
 }
@@ -375,18 +401,25 @@ fn layout_shaped_run(
     for (info, pos) in iter::zip(glyph_buffer.glyph_infos(), glyph_buffer.glyph_positions()) {
         let glyph_id = skrifa::GlyphId::new(info.glyph_id);
         let cluster = info.cluster;
-        let mut advance_width_px = if let Some(ys) = studio_y_scale {
-            FontFace::studio_advance_px(pos.x_advance, ys) * ctx.pixels_per_point
-        } else {
-            pos.x_advance as f32 * px_scale
-        };
-        let x_offset_px = pos.x_offset as f32 * px_scale;
-        let y_offset_px = -(pos.y_offset as f32 * px_scale); // harfrust Y+ up → screen Y+ down
-
         let chr = run_text
             .get(cluster as usize..)
             .and_then(|s| s.chars().next())
             .unwrap_or('\u{FFFD}'); // Unicode Replacement Character
+
+        let mut advance_width_px = match studio_y_scale {
+            // (a tab and a glyph the face lacks take their advance below)
+            Some(ys) if chr != '\t' && glyph_id != skrifa::GlyphId::NOTDEF => {
+                let (nominal, upem) = match (ctx.studio_advance, font.fonts_by_id.get_mut(&run.font_key)) {
+                    (Some(_), Some(ff)) => (ff.nominal_advance(glyph_id, face_metrics), ff.units_per_em()),
+                    _ => (pos.x_advance, 1000),
+                };
+                ctx.studio_px(nominal, pos.x_advance, ys, upem)
+            }
+            Some(_) => 0.0,
+            None => pos.x_advance as f32 * px_scale,
+        };
+        let x_offset_px = pos.x_offset as f32 * px_scale;
+        let y_offset_px = -(pos.y_offset as f32 * px_scale); // harfrust Y+ up → screen Y+ down
 
         // Tab is a layout concept, not a glyph — the shaper doesn't know about tab stops.
         // Override the advance width using the font's configured tab size.
@@ -394,15 +427,14 @@ fn layout_shaped_run(
             let tweak = font.fonts_by_id.get(&run.font_key).map(|ff| ff.tweak());
             let tab_size = tweak.map_or(4.0, |t| t.tab_size);
             let (_, space_info) = font.glyph_info(' ', face_metrics);
-            let space_width_px = if let Some(ys) = studio_y_scale {
-                FontFace::studio_advance_px(
-                    space_info.advance_width_unscaled.0.round() as i32,
-                    ys,
-                ) * ctx.pixels_per_point
+            advance_width_px = if let Some(ys) = studio_y_scale {
+                // (Studio: four spaces, each advanced as a space)
+                let space = space_info.advance_width_unscaled.0.round() as i32;
+                let upem = font.fonts_by_id.get(&run.font_key).map_or(1000, |ff| ff.units_per_em());
+                (0..tab_size.round().max(0.0) as u32).map(|_| ctx.studio_px(space, space, ys, upem)).sum()
             } else {
-                space_info.advance_width_unscaled.0 * px_scale
+                tab_size * space_info.advance_width_unscaled.0 * px_scale
             };
-            advance_width_px = tab_size * space_width_px;
         }
 
         // Thin space (U+2009) and narrow no-break space (U+202F):
@@ -462,7 +494,7 @@ fn layout_shaped_run(
                 .get(&fallback_key)
                 .map(|ff| {
                     let (fs, ys) = if let Some(ts) = ctx.studio_text_size {
-                        (ff.studio_em_size(ts), Some(ff.studio_y_scale(ts)))
+                        (ff.studio_em_size(ts, ctx.pixels_per_point), Some(ff.studio_y_scale(ts, ctx.pixels_per_point)))
                     } else {
                         (ctx.font_size, None)
                     };
@@ -474,10 +506,9 @@ fn layout_shaped_run(
                 .unwrap_or_default();
             let (_, glyph_info) = font.glyph_info(chr, &fallback_metrics);
             let advance_width_px = if let Some(ys) = fallback_ys {
-                FontFace::studio_advance_px(
-                    glyph_info.advance_width_unscaled.0.round() as i32,
-                    ys,
-                ) * ctx.pixels_per_point
+                let units = glyph_info.advance_width_unscaled.0.round() as i32;
+                let upem = font.fonts_by_id.get(&fallback_key).map_or(1000, |ff| ff.units_per_em());
+                ctx.studio_px(units, units, ys, upem)
             } else {
                 glyph_info.advance_width_unscaled.0 * fallback_metrics.px_scale_factor
             };
@@ -601,6 +632,7 @@ fn layout_section(
     section: &LayoutSection,
     out_paragraphs: &mut Vec<Paragraph>,
     seen_alpha: &mut bool,
+    studio_pen: &mut i64,
 ) -> harfrust::UnicodeBuffer {
     let LayoutSection {
         leading_space,
@@ -615,7 +647,7 @@ fn layout_section(
         studio_text_size,
         primary_font_key.and_then(|k| font.fonts_by_id.get(&k)),
     ) {
-        (Some(ts), Some(ff)) => ff.studio_em_size(ts),
+        (Some(ts), Some(ff)) => ff.studio_em_size(ts, pixels_per_point),
         _ => font_size,
     };
     let font_metrics = font.styled_metrics(pixels_per_point, primary_em_size, &format.coords);
@@ -649,6 +681,8 @@ fn layout_section(
         bidi_level: 0,
         bidi_run: 0,
         outline: format.outline,
+        studio_advance: format.studio_advance,
+        studio_pen: *studio_pen,
     };
     let mut runs = Vec::new();
 
@@ -681,7 +715,7 @@ fn layout_section(
             };
 
             let (eff_font_size, studio_y_scale) = if let Some(ts) = studio_text_size {
-                (font_face.studio_em_size(ts), Some(font_face.studio_y_scale(ts)))
+                (font_face.studio_em_size(ts, pixels_per_point), Some(font_face.studio_y_scale(ts, pixels_per_point)))
             } else if primary_font_key.is_some_and(|pk| pk != run.font_key)
                 && font_face.tweak().normalize_line_height
             {
@@ -774,6 +808,7 @@ fn layout_section(
         }
     }
 
+    *studio_pen = ctx.studio_pen;
     shape_buffer
 }
 
@@ -1178,7 +1213,7 @@ fn replace_last_glyph_with_overflow_character(
             .get(&font_id)
             .map(|f| {
                 let (fs, ys) = if let Some(ts) = section.format.studio_text_size {
-                    (f.studio_em_size(ts), Some(f.studio_y_scale(ts)))
+                    (f.studio_em_size(ts, pixels_per_point), Some(f.studio_y_scale(ts, pixels_per_point)))
                 } else {
                     (font_size, None)
                 };
@@ -1196,7 +1231,7 @@ fn replace_last_glyph_with_overflow_character(
                 .first()
                 .and_then(|k| font.fonts_by_id.get(k)),
         ) {
-            (Some(ts), Some(ff)) => ff.studio_em_size(ts),
+            (Some(ts), Some(ff)) => ff.studio_em_size(ts, pixels_per_point),
             _ => font_size,
         };
         let mut font_face = font.fonts_by_id.get_mut(&font_id);
@@ -1209,7 +1244,6 @@ fn replace_last_glyph_with_overflow_character(
 
         let advance_width_px = if let Some(ys) = studio_ys {
             FontFace::studio_advance_px(glyph_info.advance_width_unscaled.0.round() as i32, ys)
-                * pixels_per_point
         } else {
             glyph_info.advance_width_unscaled.0 * font_face_metrics.px_scale_factor
         };
@@ -1281,12 +1315,29 @@ fn halign_and_justify_row(
     wrap_width: f32,
     justify: bool,
     keep_trailing_whitespace: bool,
+    studio: bool,
 ) {
     #![expect(clippy::useless_let_if_seq)] // False positive
 
     let row = Arc::make_mut(&mut placed_row.row);
 
     if row.glyphs.is_empty() {
+        return;
+    }
+
+    // rustudio: a Studio text row is as wide as Roblox's line, which the line
+    // breaker worked out (`line_break_studio`): whitespace a paragraph starts
+    // with counts, trailing whitespace as Roblox's rules have it. It is placed
+    // at that width as laid out. (A Roblox 0.747 client, RUR wrap-1x.json:
+    // "   leading spaces here" wrapped at 14 px is 103 px, its spaces counted;
+    // "trailing spaces here   " in a 10 px box is 10.)
+    if studio && !justify {
+        let width = row.size.x;
+        placed_row.pos.x = point_scale.round_to_pixel(match halign {
+            Align::LEFT => 0.0,
+            Align::Center => -width / 2.0,
+            Align::RIGHT => -width,
+        });
         return;
     }
 

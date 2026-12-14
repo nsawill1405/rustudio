@@ -592,6 +592,97 @@ sg:WaitForChild("Btn"):AddTag("StyledBtn")
             "ThreadedPlay mirror must inherit StyleSheet properties from the live client doc ({diag})"
         );
     }
+
+    /// A StyleSheet's `::UIListLayout` is a detached component the worker
+    /// creates; the presentation mirror `Gui::draw` lays out has no such
+    /// instance. Its host must still lay its children out in a row there
+    /// (ExperienceChat's input bar and the escape menu are Foundation rows:
+    /// without it the bar's text box was 0 wide and wrapped a character a
+    /// line, the menu's buttons piled up in a corner).
+    #[test]
+    fn styled_list_layout_lays_out_on_mirrored_play_document() {
+        use rbx_dom_weak::types::{UDim, UDim2};
+        let mut game = Game::new(None);
+        let sg_parent = game.doc.find_child(game.doc.dom.root_ref(), "StarterGui").unwrap();
+        let sg = game.doc.dom.insert(sg_parent, InstanceBuilder::new("ScreenGui").with_name("StyledRowGui"));
+        let sheet = game.doc.dom.insert(sg, InstanceBuilder::new("StyleSheet").with_name("Sheet"));
+        game.doc.dom.insert(
+            sheet,
+            InstanceBuilder::new("StyleRule").with_name("Row").with_property("Selector", ".Row::UIListLayout"),
+        );
+        game.doc.dom.insert(sg, InstanceBuilder::new("StyleLink").with_property("StyleSheet", sheet));
+        let row = game.doc.dom.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_name("RowFrame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 300), UDim::new(0.0, 40))),
+        );
+        for (name, order) in [("A", 1), ("B", 2)] {
+            game.doc.dom.insert(
+                row,
+                InstanceBuilder::new("Frame")
+                    .with_name(name)
+                    .with_property("LayoutOrder", order)
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 50), UDim::new(0.0, 20))),
+            );
+        }
+        game.doc.dom.insert(
+            sg,
+            InstanceBuilder::new("LocalScript").with_name("Apply").with_property(
+                "Source",
+                r#"
+local sg = script.Parent
+sg:WaitForChild("Sheet"):WaitForChild("Row"):SetProperties({ FillDirection = Enum.FillDirection.Horizontal, SortOrder = Enum.SortOrder.LayoutOrder })
+sg:WaitForChild("RowFrame"):AddTag("Row")
+"#,
+            ),
+        );
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let mut gui = rustudio_engine::gui::Gui::default();
+        let mut store = rustudio_core::assets::AssetStore::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut gap = None;
+        for _ in 0..40 {
+            game.threaded_step(PlayKeyboard::unfocused(), 1.0 / 60.0, &mut ());
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                gui.draw(
+                    ui.ctx(),
+                    ui.painter(),
+                    rustudio_engine::gui::DrawIn {
+                        render_state: None,
+                        doc: &game.doc,
+                        cam: &game.cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: true,
+                        roots: rustudio_engine::gui::Roots::View,
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            // (the PlayerGui copy: StarterGui's is not laid out)
+            let pos = |name: &str| {
+                game.doc
+                    .dom
+                    .descendants_of(game.doc.dom.root_ref())
+                    .into_iter()
+                    .filter(|i| i.name == name && game.doc.dom.get_by_ref(i.parent()).is_some_and(|p| p.name == "RowFrame"))
+                    .find_map(|i| gui.layout.get(&i.referent()).map(|b| b.pos))
+            };
+            if let (Some(a), Some(b)) = (pos("A"), pos("B")) {
+                gap = Some([b[0] - a[0], b[1] - a[1]]);
+                if gap == Some([50.0, 0.0]) {
+                    break;
+                }
+            }
+        }
+        game.stop_play(&mut ());
+        assert_eq!(gap, Some([50.0, 0.0]), "B beside A in the styled row on the mirror");
+    }
 }
 use egui::Rect;
 use rbx_dom_weak::{Instance, InstanceBuilder, Ustr, types::{Ref, Variant}};

@@ -605,6 +605,23 @@ fn text_of(mut r: ureq::http::Response<ureq::Body>) -> Result<(u16, String)> {
     Ok((status, s))
 }
 
+fn asset_cdn_url(location: &str) -> bool {
+    let Ok(uri) = location.parse::<ureq::http::Uri>() else { return false };
+    let Some(authority) = uri.authority() else { return false };
+    // Check the whole authority, not just host(): no userinfo, escaped
+    // labels or ports other than the HTTPS default.
+    let authority = authority.as_str();
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    let mut labels = host.rsplit('.');
+    uri.scheme_str() == Some("https")
+        && labels.next().is_some_and(|s| s.eq_ignore_ascii_case("com"))
+        && labels.next().is_some_and(|s| s.eq_ignore_ascii_case("rbxcdn"))
+        && labels.all(|s| {
+            !s.is_empty() && !s.starts_with('-') && !s.ends_with('-')
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 /// The `.ROBLOSECURITY` value a reply rotated out (`Set-Cookie`), if any.
 fn trusted_rotation_origin(uri: &ureq::http::Uri) -> bool {
     uri.scheme_str() == Some("https")
@@ -824,6 +841,34 @@ impl Session {
     /// (CDN locations and thumbnails don't want it).
     pub fn fetch_bytes(&self, url: &str, with_cookie: bool) -> Result<(u16, Vec<u8>)> {
         self.get_bytes(url, with_cookie)
+    }
+
+    /// InsertService's v1 request may return the bytes or redirect to the CDN.
+    /// Only the fixed delivery endpoint receives session headers.
+    pub fn fetch_asset_version(&self, id: u64, context: u64) -> Result<(u16, Vec<u8>)> {
+        Self::asset_version_with(id, context, |url, auth| self.get_bytes_response(url, auth))
+    }
+
+    fn asset_version_with(
+        id: u64,
+        context: u64,
+        mut get: impl FnMut(&str, bool) -> Result<ureq::http::Response<ureq::Body>>,
+    ) -> Result<(u16, Vec<u8>)> {
+        let url = format!("https://assetdelivery.roblox.com/v1/asset/?assetversionid={id}&serverplaceid={context}&scriptinsert=1&clientinsert=0");
+        let mut response = get(&url, true)?;
+        let mut redirects = 0;
+        while matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if redirects == 5 {
+                return Err(Error::new("too many asset redirects"));
+            }
+            let location = response.headers().get("location")
+                .and_then(|v| v.to_str().ok())
+                .filter(|url| asset_cdn_url(url))
+                .ok_or_else(|| Error::new("invalid asset redirect"))?;
+            response = get(location, false)?;
+            redirects += 1;
+        }
+        Ok((response.status().as_u16(), Self::read_bytes(response)?))
     }
 
     /// GET returning bytes (assets), gzip bodies inflated.
@@ -1690,6 +1735,71 @@ mod rotation {
         assert_eq!(reply.get_uri().host(), Some("127.0.0.1"));
         assert_eq!(reply.get_uri().path(), "/final");
         assert!(rotated_cookie(&reply).is_none());
+    }
+
+    #[test]
+    fn asset_version_returns_direct_responses_without_following_location() {
+        for status in [200u16, 403] {
+            let reply = Session::asset_version_with(42, 0, |url, auth| {
+                assert!(auth);
+                assert!(url.starts_with("https://assetdelivery.roblox.com/v1/asset/?assetversionid=42&"));
+                Ok(ureq::http::Response::builder()
+                    .status(status)
+                    .header("Location", "https://tr.rbxcdn.com/ignored")
+                    .body(ureq::Body::builder().data(b"direct".to_vec())).unwrap())
+            }).unwrap();
+            assert_eq!(reply, (status, b"direct".to_vec()));
+        }
+    }
+
+    #[test]
+    fn asset_version_redirects_send_credentials_only_to_delivery() {
+        const CDN: &str = "https://tr.rbxcdn.com/asset?key=a%2Fb";
+        const FINAL: &str = "https://T0.RBXCDN.COM:443/content";
+        let server = MockServer::start(Arc::new(|req: &MockRequest| match req.path.as_str() {
+            "/delivery" => MockReply::json(302, "{}").with_header("Location", CDN),
+            "/cdn" => MockReply::json(307, "{}").with_header("Location", FINAL),
+            _ => MockReply::json(200, "payload"),
+        })).unwrap();
+        let s = Session::unchecked(Cookie::new("test-value").unwrap(), mock(""));
+        let reply = Session::asset_version_with(42, 0, |url, auth| {
+            let path = match url {
+                "https://assetdelivery.roblox.com/v1/asset/?assetversionid=42&serverplaceid=0&scriptinsert=1&clientinsert=0" => "delivery",
+                CDN => "cdn",
+                FINAL => "content",
+                _ => panic!("unexpected request"),
+            };
+            s.get_bytes_response(&format!("{}/{path}", server.base), auth)
+        }).unwrap();
+        assert_eq!(reply, (200, b"payload".to_vec()));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].header("cookie").is_some());
+        for request in &requests[1..] {
+            for header in ["cookie", "authorization", "x-csrf-token", "roblox-place-id"] {
+                assert!(request.header(header).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn asset_version_rejects_untrusted_redirects_before_fetching() {
+        for location in [
+            "", "/asset", "//tr.rbxcdn.com/asset", "http://tr.rbxcdn.com/asset",
+            "https://tr.rbxcdn.com:444/", "https://bad@tr.rbxcdn.com/",
+            "https://tr.rbxcdn.com@evil.example/", "https://tr.rbxcdn.com.evil.example/",
+            "https://evilrbxcdn.com/", "https://auth.roblox.com/", "https://localhost/",
+        ] {
+            let mut calls = 0;
+            let reply = Session::asset_version_with(42, 0, |_, _| {
+                calls += 1;
+                Ok(ureq::http::Response::builder().status(302)
+                    .header("Location", location)
+                    .body(ureq::Body::builder().data(Vec::new())).unwrap())
+            });
+            assert!(reply.is_err(), "{location}");
+            assert_eq!(calls, 1, "{location}");
+        }
     }
 
     #[test]

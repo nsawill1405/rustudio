@@ -3352,10 +3352,12 @@ mod tests {
     fn create_dock_widget_yields_a_frame() {
         let (mut h, mut doc) = host_with(
             r#"
-            local n = 0
-            game:GetService("RunService").Heartbeat:Connect(function() n += 1 end)
+            -- (the caller resumes at a later resumption point, before
+            -- that frame's Heartbeat: Studio 0.748 edit frames)
+            local deferred = false
+            task.defer(function() deferred = true end)
             local w = plugin:CreateDockWidgetPluginGui("Y", DockWidgetPluginGuiInfo.new())
-            print("[T] after", n > 0, w.ClassName)
+            print("[T] after", deferred, w.ClassName)
             "#,
         );
         let out = run(&mut h, &mut doc, 4);

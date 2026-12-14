@@ -45,6 +45,9 @@ struct Interp {
     focus_to: Xform,
     t: f64,
     dur: f64,
+    /// A script wrote Focus: the tween ends at the next step, firing
+    /// InterpolationFinished without moving the camera again.
+    ended: bool,
 }
 
 /// Per-document camera runtime state (adapted from roblox-engine-emulator
@@ -57,6 +60,10 @@ struct CamState {
     start_cam: Option<Ref>,
     screened: HashSet<Ref>,
     near_01: HashSet<Ref>,
+    /// Cameras the engine made because the CurrentCamera was destroyed or
+    /// left the Workspace: with no screen they read 800 x 600 (a nil write's
+    /// replacement reads 1 x 1; Studio 0.747, REE camera_headless).
+    replaced: HashSet<Ref>,
     /// (FieldOfView float32 bits, exact radians in float32)
     radians: HashMap<Ref, (u32, f32)>,
     rolls: HashMap<Ref, f32>,
@@ -111,7 +118,16 @@ fn near_plane(lua: &Lua, cam: Ref) -> mlua::Result<f32> {
 
 fn viewport_raw(lua: &Lua, cam: Ref) -> mlua::Result<(f32, f32)> {
     if !has_screen(lua, cam)? {
-        return Ok((1.0, 1.0));
+        let replaced = with_cams(lua, |st| st.replaced.contains(&cam))?;
+        // (a replacement on a client with a window has the window's size
+        // at once: REE camera_current_screen "made Made1[Workspace 1920
+        // 1080 -0.5]"; a headless one 800 x 600)
+        if !replaced {
+            return Ok((1.0, 1.0));
+        }
+        if !(world(lua)?.input.view_size[0] > 0.0) {
+            return Ok((800.0, 600.0));
+        }
     }
     let v = world(lua)?.input.view_size;
     if v[0] > 0.0 && v[1] > 0.0 {
@@ -578,7 +594,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 to
             };
             with_cams(lua, |st| {
-                st.interp.insert(this, Interp { from, to: target, focus_from, focus_to: focus, t: 0.0, dur });
+                st.interp.insert(this, Interp { from, to: target, focus_from, focus_to: focus, t: 0.0, dur, ended: false });
             })?;
             none()
         })(),
@@ -788,6 +804,14 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             if changed {
                 notify_prop_in(lua, r, "Focus");
             }
+            // (a Focus write ends a tween at the next render step: REE
+            // camera_interpolate "finished in the render step after the
+            // write true", "focus as written true")
+            with_cams(lua, |st| {
+                if let Some(it) = st.interp.get_mut(&r) {
+                    it.ended = true;
+                }
+            })?;
         }
         "FieldOfView" => {
             let d = number()?;
@@ -865,8 +889,8 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 }
                 v => opt_inst(v).ok_or_else(|| {
                     rt_err(format!(
-                        "Unable to assign property CameraSubject. Object expected, got {}",
-                        v.type_name()
+                        "Unable to assign property CameraSubject. Instance expected, got {}",
+                        crate::cmeta::type_name(v)
                     ))
                 })?,
             };
@@ -896,45 +920,79 @@ pub fn forget_collected(lua: &Lua, freed: &[Ref]) {
     for r in freed {
         st.screened.remove(r);
         st.near_01.remove(r);
+        st.replaced.remove(r);
         st.radians.remove(r);
         st.rolls.remove(r);
         st.interp.remove(r);
     }
 }
 
-pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
-    replenish_camera(lua)?;
-    // Admit newly parented parts into QueryCache on tree changes so they enter
-    // GetLargestCutoffDistance on the next frame without updating the spatial
-    // grid for CFrame-only frames when no spatial query is running.
-    crate::runtime::ext::warm_cutoff_queries(lua);
-    let cur_cam = {
-        let w = match world(lua) {
-            Ok(w) => w,
-            Err(_) => return Ok(()),
-        };
+/// The render step, once the PreRender handlers ran: a client's
+/// CurrentCamera gets the window and a near plane 0.1 out, for good wherever
+/// it goes (ViewportSize's Changed, then NearPlaneZ's; a camera the engine
+/// made has the window already, so only NearPlaneZ's). REE
+/// camera_current_screen "preRender: New Changed ViewportSize | preRender:
+/// New Changed NearPlaneZ". Studio's edit DataModel draws its view too, so
+/// its CurrentCamera is screened the same way; only a play server has none.
+/// Whether anything changed.
+pub fn screen_current(lua: &Lua) -> mlua::Result<bool> {
+    let cam = {
+        let w = world(lua)?;
         if w.side == Side::Server && w.mode != RunMode::Edit {
-            None
-        } else {
-            w.d().workspace().and_then(|ws| refp(w.d(), ws, "CurrentCamera"))
+            return Ok(false);
+        }
+        match w.d().workspace().and_then(|ws| refp(w.d(), ws, "CurrentCamera")) {
+            Some(c) => c,
+            None => return Ok(false),
         }
     };
-    if let Some(cam) = cur_cam {
-        let (added_screen, added_near) = with_cams(lua, |st| {
-            let s = st.start_cam != Some(cam) && st.screened.insert(cam);
-            let n = st.start_cam != Some(cam) && st.near_01.insert(cam);
-            (s, n)
-        })?;
-        if added_screen {
-            notify_prop_in(lua, cam, "ViewportSize");
-        }
-        if added_near {
-            notify_prop_in(lua, cam, "NearPlaneZ");
-        }
+    let before = viewport_raw(lua, cam)?;
+    let (added_screen, added_near) = with_cams(lua, |st| {
+        let s = st.start_cam != Some(cam) && st.screened.insert(cam);
+        let n = st.start_cam != Some(cam) && st.near_01.insert(cam);
+        (s, n)
+    })?;
+    if added_screen && viewport_raw(lua, cam)? != before {
+        notify_prop_in(lua, cam, "ViewportSize");
     }
-    let mut moves: Vec<(Ref, Xform, Xform, bool)> = Vec::new();
+    if added_near {
+        notify_prop_in(lua, cam, "NearPlaneZ");
+    }
+    Ok(added_screen || added_near)
+}
+
+/// The spatial index takes in what came since its last step: parts newly
+/// parented enter QueryCache (GetLargestCutoffDistance) without updating
+/// the spatial grid for CFrame-only frames when no spatial query runs, and
+/// the grid's waiting parts go in (spatial_grid::take_in_all). Each side
+/// does this at the frame's start (`step`), a server again after its waits
+/// resumed, before Heartbeat (runtime step_timers; REE camera_cutoff,
+/// server: "new, at the Heartbeat true 14.000"; client "0.000").
+pub(crate) fn take_in(lua: &Lua) {
+    crate::runtime::ext::warm_cutoff_queries(lua);
+    if let Ok(w) = world(lua) {
+        crate::spatial_grid::take_in_all(lua, w.d());
+    }
+}
+
+pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
+    take_in(lua);
+    let mut moves: Vec<(Ref, Option<(Xform, Xform)>, bool)> = Vec::new();
+    // (only the CurrentCamera's tween runs, another's never reaches its end;
+    // a Focus write ends either: REE camera_interpolate "other fired 1")
+    let current = {
+        let w = world(lua)?;
+        w.d().workspace().and_then(|ws| refp(w.d(), ws, "CurrentCamera"))
+    };
     with_cams(lua, |st| {
         st.interp.retain(|cam, it| {
+            if it.ended {
+                moves.push((*cam, None, true));
+                return false;
+            }
+            if Some(*cam) != current {
+                return true;
+            }
             it.t += dt;
             let k = (it.t / it.dur).min(1.0) as f32;
             let qa = Quat::from_mat3(&it.from.rot).normalize();
@@ -942,16 +1000,18 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             let cf = Xform { pos: it.from.pos.lerp(it.to.pos, k), rot: Mat3::from_quat(qa.slerp(qb, k)) };
             let focus = Xform { pos: it.focus_from.pos.lerp(it.focus_to.pos, k), rot: it.focus_to.rot };
             let done = k >= 1.0;
-            moves.push((*cam, cf, focus, done));
+            moves.push((*cam, Some((cf, focus)), done));
             !done
         });
     })?;
-    for (cam, cf, focus, done) in moves {
+    for (cam, pose, done) in moves {
         if !world(lua)?.d().exists(cam) {
             continue;
         }
-        write_camera_cframe(lua, cam, cf)?;
-        store_prop(lua, cam, "Focus", Variant::CFrame(focus.to_cframe()))?;
+        if let Some((cf, focus)) = pose {
+            write_camera_cframe(lua, cam, cf)?;
+            store_prop(lua, cam, "Focus", Variant::CFrame(focus.to_cframe()))?;
+        }
         if done {
             world(lua)?.fire(cam, "InterpolationFinished", vec![]);
         }
@@ -959,22 +1019,45 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     Ok(())
 }
 
-fn replenish_camera(lua: &Lua) -> mlua::Result<()> {
-    let (ws, cam, made) = {
+/// The simulation step's camera: with none current in the Workspace, its
+/// first Camera child becomes current (every other Camera child of the
+/// Workspace parented to nil, as a script's write does), else a new one is
+/// made. Runs after the PostSimulation handlers (runtime step_timers; REE
+/// camera_current "nil beside two Workspace cameras").
+pub(crate) fn replenish_camera(lua: &Lua) -> mlua::Result<()> {
+    let (ws, cam, made, replaced) = {
         let mut w = world(lua)?;
         let d = w.dm();
         let Some(ws) = d.workspace() else { return Ok(()) };
+        // (a CurrentCamera that was there but went, not one written nil)
+        let had = refp(d, ws, "CurrentCamera").is_some();
         let Some((cam, made)) = d.replenish_camera() else { return Ok(()) };
         if made {
             d.mark_tree(cam);
         }
         d.mark_prop(ws, rbx_dom_weak::ustr("CurrentCamera"));
-        (ws, cam, made)
+        (ws, cam, made, had)
     };
     if made {
+        if replaced {
+            with_cams(lua, |st| st.replaced.insert(cam))?;
+        }
         fire_parent_signals(lua, cam, Ref::none(), ws, vec![cam])?;
     }
     notify_prop_in(lua, ws, "CurrentCamera");
+    if !made {
+        let others: Vec<Ref> = {
+            let w = world(lua)?;
+            let d = w.d();
+            d.dom
+                .get_by_ref(ws)
+                .map(|i| i.children().iter().copied().filter(|&c| c != cam && d.class_of(c).as_deref() == Some("Camera")).collect())
+                .unwrap_or_default()
+        };
+        for c in others {
+            crate::runtime::set_parent(lua, c, Ref::none())?;
+        }
+    }
     Ok(())
 }
 #[cfg(test)]

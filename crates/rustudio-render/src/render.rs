@@ -780,6 +780,28 @@ enum Pass {
     Decal,
 }
 
+/// Tracks the pipeline a render pass has bound so far. One binder spans every
+/// draw loop of a pass, so a run whose pipeline is already bound skips the
+/// redundant `set_pipeline`. `'a` is the pass's own borrow of its pipelines.
+struct PipelineBinder<'a, P: ?Sized> {
+    bound: Option<&'a P>,
+}
+
+impl<'a, P: ?Sized> PipelineBinder<'a, P> {
+    fn new() -> Self {
+        Self { bound: None }
+    }
+
+    /// Calls `set` with `pipe` unless it is already the bound pipeline.
+    fn bind(&mut self, pipe: &'a P, set: impl FnOnce(&'a P)) {
+        if self.bound.is_some_and(|b| std::ptr::eq(b, pipe)) {
+            return;
+        }
+        set(pipe);
+        self.bound = Some(pipe);
+    }
+}
+
 fn pass_of(p: &PartDraw) -> Option<Pass> {
     if p.tex_mode == TexMode::Decal && p.texture.is_some() {
         // Texture batching changes coplanar decal layer order. Keep decals
@@ -11610,6 +11632,7 @@ impl Renderer {
             // (Low profiles' parts use vs_part_opaque_low; water may discard;
             // skipped on mobile TBDR GPUs and GL/GLES via caps.use_depth_prepass.)
             static NO_DEPTH_PREPASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let mut bound = PipelineBinder::new();
             if low_opaque.is_none()
                 && self.caps.use_depth_prepass()
                 && !*NO_DEPTH_PREPASS.get_or_init(|| std::env::var_os("RUSTUDIO_NO_DEPTH_PREPASS").is_some())
@@ -11619,14 +11642,14 @@ impl Renderer {
                 pass.set_vertex_buffer(1, self.static_buf.slice(..));
                 for r in static_ranges.iter().filter(|r| r.0 == Pass::Opaque) {
                     if !water(&self.st.raw[r.2 as usize..r.3 as usize]) {
-                        pass.set_pipeline(viewport.depth_prepass(device, usize::from(!self.culls_back(r.1 .0))));
+                        bound.bind(viewport.depth_prepass(device, usize::from(!self.culls_back(r.1 .0))), |p| pass.set_pipeline(p));
                         draw_uncounted(&mut pass, r.1, r.2..r.3, r.4);
                     }
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for r in &opaque_runs {
                     if !water(&raw[r.1 as usize..r.2 as usize]) {
-                        pass.set_pipeline(viewport.depth_prepass(device, usize::from(!self.culls_back(r.0 .0))));
+                        bound.bind(viewport.depth_prepass(device, usize::from(!self.culls_back(r.0 .0))), |p| pass.set_pipeline(p));
                         draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
                     }
                 }
@@ -11634,12 +11657,12 @@ impl Renderer {
             unbind();
             pass.set_vertex_buffer(1, self.static_buf.slice(..));
             for r in static_ranges.iter().filter(|r| r.0 == Pass::Opaque) {
-                pass.set_pipeline(opaque_pipe(r.1, &self.st.raw[r.2 as usize..r.3 as usize]));
+                bound.bind(opaque_pipe(r.1, &self.st.raw[r.2 as usize..r.3 as usize]), |p| pass.set_pipeline(p));
                 draw(&mut pass, r.1, r.2..r.3, r.4, &mut calls);
             }
             pass.set_vertex_buffer(1, self.instance_buf.slice(..));
             for r in &opaque_runs {
-                pass.set_pipeline(opaque_pipe(r.0, &raw[r.1 as usize..r.2 as usize]));
+                bound.bind(opaque_pipe(r.0, &raw[r.1 as usize..r.2 as usize]), |p| pass.set_pipeline(p));
                 draw_scene_dynamic(&mut pass, r.0, r.1..r.2, &mut calls);
             }
             // Terrain chunks (front-to-back for early-Z) and decoration grass in view.
@@ -14432,5 +14455,32 @@ mod gles_shader_tests {
                 assert!(!glsl.is_empty());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pipeline_binder_tests {
+    use super::PipelineBinder;
+
+    #[test]
+    fn binder_sets_pipeline_only_on_transitions() {
+        // Dummy pipeline tokens. The binder compares by address, so draws reference the same slot.
+        let pipes = [[1u8, 0, 0, 0], [2, 0, 0, 0]];
+        // (slot, setter count after the draw): first draw, alternation, then repeats of the
+        // bound pipeline (rows 3-4). A static/dynamic buffer switch reuses the pipeline, so it
+        // is a repeat here: the binder never re-sets for a same-slot draw.
+        let table = [(0, 1), (0, 1), (1, 2), (0, 3), (0, 3), (1, 4)];
+        let mut binder = PipelineBinder::new();
+        let mut bound = Vec::new();
+        for (step, &(slot, sets)) in table.iter().enumerate() {
+            binder.bind(&pipes[slot], |p| bound.push(*p));
+            assert_eq!(bound.len(), sets, "setter count after draw {step}");
+        }
+        assert_eq!(bound, [pipes[0], pipes[1], pipes[0], pipes[1]]);
+
+        let mut fresh = PipelineBinder::new();
+        let mut fresh_sets = 0;
+        fresh.bind(&pipes[0], |_| fresh_sets += 1);
+        assert_eq!(fresh_sets, 1);
     }
 }

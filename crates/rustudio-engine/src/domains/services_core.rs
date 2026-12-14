@@ -538,7 +538,11 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
     }
     match name {
         "GetTextSize" => {
-            if world(lua).is_ok_and(|w| w.side == Side::Server && w.mode != RunMode::Edit) {
+            // A play server measures no text for its game scripts; Studio's
+            // edit DataModel, on the server side too, does, and so does a
+            // plugin in any DataModel (plugins size their widgets with it:
+            // `security::plugin_caller`).
+            if world(lua).is_ok_and(|w| w.side == Side::Server && w.mode != RunMode::Edit) && !crate::runtime::security::plugin_caller(lua) {
                 let v2_new: Function = lua.globals().get::<Table>("Vector2")?.get("new")?;
                 return Ok(MultiValue::from_iter([v2_new.call::<Value>((0.0, 0.0))?]));
             }
@@ -568,11 +572,20 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             Ok(MultiValue::from_iter([v2_new.call::<Value>((w as f64, h as f64))?]))
         }
         "GetTextBoundsAsync" => {
-            if world(lua).is_ok_and(|w| w.side == Side::Server && w.mode != RunMode::Edit) {
+            // The argument is checked first, a server's refusal after (REE
+            // text_bounds, server: "a Part: error Argument 1 is invalid").
+            let p = match arg(args, 1) {
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => opt_inst(&v).ok_or_else(|| rt_err("Unable to cast value to Object"))?,
+            };
+            if world(lua)?.d().class_of(p).as_deref() != Some("GetTextBoundsParams") {
+                return Err(rt_err("Argument 1 is invalid: expected 'GetTextBoundsParams' instance type"));
+            }
+            // (only a play server refuses: Studio's edit DataModel measures
+            // for its plugins, the Rojo plugin's notifications size by it)
+            if world(lua).is_ok_and(|w| w.side == Side::Server && w.mode != RunMode::Edit) && !crate::runtime::security::plugin_caller(lua) {
                 return Err(rt_err("Typesetting is not enabled in this DataModel"));
             }
-            let p = opt_inst(&arg(args, 1))
-                .ok_or_else(|| rt_err("GetTextBoundsAsync: GetTextBoundsParams expected"))?;
             let (text, size, fk, width, rich) = {
                 let w = world(lua)?;
                 let d = w.d();

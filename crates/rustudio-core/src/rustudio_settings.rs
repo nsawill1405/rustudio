@@ -713,7 +713,7 @@ pub fn init(persist: bool) {
     {
     let file = file_for(
         persist,
-        std::env::var_os("RUSTUDIO_DETERMINISTIC").is_some(),
+        crate::deterministic(),
         std::env::var_os("RUSTUDIO_SETTINGS_FILE").map(PathBuf::from),
     );
     let Some(f) = file else { return };

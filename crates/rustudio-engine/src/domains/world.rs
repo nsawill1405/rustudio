@@ -31,7 +31,7 @@ use crate::runtime::*;
 #[path = "world_part.rs"]
 pub mod part;
 #[path = "world_camera.rs"]
-mod camera;
+pub(crate) mod camera;
 #[path = "world_constraints.rs"]
 mod constraints;
 #[path = "world_terrain.rs"]
@@ -217,6 +217,9 @@ pub const METHODS: &[(&str, &str)] = &[
 ];
 
 pub const EVENTS: &[(&str, &str)] = &[
+    // Present in Studio reflection but omitted from the public dump.
+    // Game scripts can connect; toggling a pair does not notify them.
+    ("CollisionGroupCollidableChanged", "PhysicsService"),
     // play.rs fires these beside Touched / TouchEnded (Studio does).
     ("LocalSimulationTouched", "BasePart"),
     ("StoppedTouching", "BasePart"),
@@ -315,6 +318,12 @@ pub fn on_enter(lua: &Lua) {
     groups::on_enter(lua);
 }
 
+/// The render step's camera work after the PreRender handlers
+/// (camera::screen_current): whether it queued signals.
+pub fn render_step(lua: &Lua) -> mlua::Result<bool> {
+    camera::screen_current(lua)
+}
+
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     camera::step(lua, dt)?;
     terrain::step(lua)?;
@@ -371,7 +380,9 @@ pub(crate) mod util {
     pub fn vec3_arg(args: &MultiValue, i: usize) -> mlua::Result<Vec3> {
         match arg(args, i) {
             Value::Nil => Err(missing(i)),
-            v => ud::<LVector3>(&v).map(|v| v.0).ok_or_else(|| rt_err("Unable to cast value to Vector3")),
+            v => ud::<LVector3>(&v)
+                .map(|v| v.0)
+                .ok_or_else(|| rt_err(format!("Unable to cast {} to Vector3", crate::runtime::ext::cast_type_name(&v)))),
         }
     }
     pub fn enum_item(lua: &Lua, ty: &str, name: &str) -> mlua::Result<Value> {

@@ -200,7 +200,7 @@ impl Game {
                 for idx in 0..client_count {
                     self.swap_client(idx);
                     if !server_authority {
-                        self.replicate_owner_props();
+                        self.replicate_owner_props(true);
                     }
                     if self.play_has_character()
                         && !self.play.as_ref().is_some_and(|s| s.map.gameplay_paused())
