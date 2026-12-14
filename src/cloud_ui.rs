@@ -424,6 +424,9 @@ pub struct CloudUi {
     pub save_error: Option<String>,
     /// The last save that went through: (version, Saved/Published).
     pub last_saved: Option<(u64, VersionType)>,
+    /// Completion marker for MCP: (a monotonically increasing sequence, Saved/Published),
+    /// set even when a Team Create server omits the new version number.
+    pub last_save_completed: Option<(u64, VersionType)>,
     window_title: String,
     /// `--open-roblox` / `--roblox-picker`: done once the session is checked.
     pub open_when_ready: Option<(u64, Option<u64>, bool)>,
@@ -780,6 +783,7 @@ impl CloudUi {
             upload_result: None,
             save_error: None,
             last_saved: None,
+            last_save_completed: None,
             window_title: String::new(),
             open_when_ready: None,
             confirm_copy_save: None,
@@ -3693,6 +3697,8 @@ impl Editor {
                                         }
                                         self.cloud.last_saved = Some((version, save.vt));
                                     }
+                                    let completion = self.cloud.last_save_completed.map(|(n, _)| n).unwrap_or(0) + 1;
+                                    self.cloud.last_save_completed = Some((completion, save.vt));
                                     self.game.doc.mark_saved_at(save.revision);
                                     let place_name = live.origin.as_ref().map(|o| o.name.as_str())
                                         .or_else(|| self.game.doc.cloud.as_ref().map(|o| o.name.as_str()))
@@ -4976,6 +4982,8 @@ impl Editor {
         match result {
             Ok(SaveOutcome::Saved { version }) => {
                 self.cloud.last_saved = Some((version, job.vt));
+                let completion = self.cloud.last_save_completed.map(|(n, _)| n).unwrap_or(0) + 1;
+                self.cloud.last_save_completed = Some((completion, job.vt));
                 let moved = current && job.relink && self.live_team_create_ids().is_none() && job.origin.is_some();
                 let still_editing = (job.is_save_as && !moved && !job.source_place_name.is_empty())
                     .then_some(job.source_place_name.as_str());

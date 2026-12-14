@@ -267,6 +267,17 @@ pub(crate) enum Op {
     Input { until: f32 },
     /// A place opening (live: a Team Create join).
     Load { live: bool, frames: u32 },
+    /// A cloud place opened so it can be exported as a project.
+    #[cfg(not(target_arch = "wasm32"))]
+    Import { frames: u32, args: J },
+    /// A saved Roblox account switch waiting for validation.
+    Account { id: u64 },
+    /// Roblox cloud work running on a background thread. When `open` is set,
+    /// a created place is opened after creation.
+    #[cfg(not(target_arch = "wasm32"))]
+    Cloud { rx: Receiver<Result<J, String>>, open: bool, discard_changes: bool },
+    /// A save/publish request to Roblox or the live Team Create server.
+    CloudSave { vt: rustudio_account::VersionType, before: Option<(u64, rustudio_account::VersionType)> },
     /// `failed_before`: the session's sync_failed when the wait began.
     TcWait { quiet: f32, out_from: u64, failed_before: bool },
     /// Asset upload running on a background thread.

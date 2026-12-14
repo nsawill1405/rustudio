@@ -463,7 +463,15 @@ fn instructions(info: &J) -> String {
          Use bee_inspect and bee_open for rig animation. Batch poses with bee_edit, measure motion with bee_sample, then bee_seek and screenshot for visual review. Use bee_clip for clip undo, redo and save. Use undo for place edits. On a live Team Create place, writes reach every collaborator; script edits sync \
          automatically in Live Scripting mode or become drafts to commit (team_create_commit_drafts) when Collaborative \
          Editing is enabled, then team_create_wait. Tool groups the person turned off fail with a \
-         message saying so. session_info lists the other rustudio windows.",
+         message saying so. session_info lists the other rustudio windows. For account-aware repo work: pull/update the \
+         repository outside rustudio, switch_account if asked, open_place for a project file/folder or open_roblox_place \
+         for a cloud place, then file_sync_configure (normally two_way=true) and file_sync_attach. Verify with \
+         file_sync_status/file_sync_diff, edit, then save_roblox_place for a cloud place or save_place for a file. \
+         Create/list cloud targets with list_experiences, list_experience_places, create_experience and create_place. \
+         Import an existing cloud experience with import_experience (or open_roblox_place, then project_bootstrap). \
+         Join Team Create only when \
+         the person explicitly wants shared live editing; those edits reach collaborators \
+         directly and do not produce a pull request. Committing, pushing and opening the PR happen outside rustudio.",
         info.get("pid").and_then(|p| p.as_u64()).unwrap_or(0)
     );
     #[cfg(not(target_arch = "wasm32"))]
