@@ -3363,7 +3363,7 @@ pub(crate) struct Mesh {
     /// DoubleSided off (an inverted-hull outline shell then shows only as its
     /// rim); Some(false) two-sided by choice (DoubleSided); None two-sided
     /// because the winding isn't known (CSG).
-    cull: Option<bool>,
+    pub(crate) cull: Option<bool>,
     /// Made for the skinning pass (STORAGE usage).
     storage: bool,
     /// Conservative local-space inscribed solid box for software occlusion culling.
@@ -5151,6 +5151,12 @@ pub struct Renderer {
     adorn: [Option<crate::adorn::AdornPass>; 3],
     /// The last frame's camera-relative view-projection (Highlights & Adorn draw with it).
     last_view_proj: Mat4,
+    /// Counts finished 3D frames (incremented by `finish_frame` whenever a
+    /// rendered frame is posted). Overlay passes compare it before and after
+    /// drawing to know whether the display texture is fresh this egui frame,
+    /// so GPU-drawn selection outlines are never composited twice on a
+    /// cached frame.
+    completed_frames: u64,
     /// The last frame's world camera position matching `last_view_proj`.
     last_cam_pos: Vec3,
     /// The last frame's ordinary view-projection.
@@ -6297,6 +6303,7 @@ impl Renderer {
             forcefield: [None, None, None],
             adorn: [None, None, None],
             last_view_proj: Mat4::IDENTITY,
+            completed_frames: 0,
             last_cam_pos: Vec3::ZERO,
             last_cull_vp: Mat4::IDENTITY,
             glass_layout,
@@ -8785,6 +8792,12 @@ impl Renderer {
             );
         }
         crate::render_thread::perform(&rs.queue, vec![encoder], None);
+        self.completed_frames = self.completed_frames.wrapping_add(1);
+    }
+
+    /// Number of finished 3D frames so far; see `completed_frames`.
+    pub fn frame_serial(&self) -> u64 {
+        self.completed_frames
     }
 
     /// The pixel dimensions of the current viewport display target, if rendered.
@@ -12049,7 +12062,7 @@ impl Renderer {
     }
 }
 
-const BUILTIN_MESHES: usize = 5;
+pub(crate) const BUILTIN_MESHES: usize = 5;
 
 impl Renderer {
     /// Get a mesh slot for this combination of culling and fidelity.

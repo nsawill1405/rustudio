@@ -32,6 +32,14 @@ and GUIs, without Wine.
   View), terrain brushes, pop-out panels, Command Palette, Auto-Recovery,
   undo/redo, cross-platform Roblox Studio clipboard interop, and Studio's menus
   and shortcuts.
+- **Whiteboxing (ProBuilder-style):** editable polygon meshes stored as
+  serializable `UnionOperation`s, with in-viewport vertex / edge / face
+  selection and hover highlights, gizmo transforms of selected elements,
+  Extrude, Inset, Subdivide, Merge, Flip, Delete, Weld, Grow/Shrink, a shape
+  library (cube, stairs, ramp, prism, cylinder, cone, sphere, torus, pipe,
+  arch, plane) placed by clicking a surface, a click-to-draw Poly Shape tool,
+  boolean cutters, undo for every step, and MCP tools for agents
+  ([docs/WHITEBOX.md](docs/WHITEBOX.md)).
 - **Script Editor:** syntax highlighting, Roblox Studio Code Assist
   autocomplete (`Alt+\`), optional Vim mode, and a live Luau Bytecode &
   Native CodeGen inspector.

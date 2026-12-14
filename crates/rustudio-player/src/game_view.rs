@@ -61,8 +61,12 @@ impl Game {
             if adornee.is_none() || !d.is_ancestor(ws, adornee) {
                 continue;
             }
-            let items: Vec<Ref> = std::iter::once(adornee)
-                .chain(d.dom.descendants_of(adornee).map(|i| i.referent()))
+            // `descendants_of` yields the adornee itself first, then every
+            // descendant: one entry per instance, never the adornee twice.
+            let items: Vec<Ref> = d
+                .dom
+                .descendants_of(adornee)
+                .map(|i| i.referent())
                 .filter(|r| self.scene.get(*r).is_some())
                 .collect();
             if items.is_empty() {

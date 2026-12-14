@@ -869,8 +869,12 @@ impl Editor {
         let key = (hover, self.game.doc.id, self.game.doc.journal_end());
         if self.hover_outline_refs.0 != Some(key) {
             let refs = if self.game.doc.dom.get_by_ref(hover).is_some() {
-                std::iter::once(hover)
-                    .chain(self.game.doc.dom.descendants_of(hover).map(|i| i.referent()))
+                // `descendants_of` includes the hovered instance itself first.
+                self.game
+                    .doc
+                    .dom
+                    .descendants_of(hover)
+                    .map(|i| i.referent())
                     .filter(|&r| self.game.scene.get(r).is_some())
                     .collect()
             } else {
@@ -914,7 +918,12 @@ impl Editor {
         out
     }
 
-    fn gizmo_frame(&self) -> Option<(Vec3, Mat3, Vec3)> {
+    pub(crate) fn gizmo_frame(&self) -> Option<(Vec3, Mat3, Vec3)> {
+        // Whitebox edit mode with elements selected: the gizmo sits on the
+        // selection and transforms only those mesh vertices.
+        if let Some(frame) = self.whitebox_gizmo_frame() {
+            return Some(frame);
+        }
         let parts = self.selected_parts_shared();
         if parts.is_empty() {
             // Only Attachments: the gizmo sits at their world position (the
@@ -1185,6 +1194,13 @@ impl Editor {
         p: Pos2,
         touch_id: Option<egui::TouchId>,
     ) {
+        // ProBuilder-style element transform: when the gizmo sits on selected
+        // mesh elements, the drag edits the mesh instead of the whole part.
+        if self.whitebox_drag_active() {
+            if self.start_whitebox_drag(rect, handle, p, touch_id) {
+                return;
+            }
+        }
         let Some((origin, axes, box_half)) = self.gizmo_frame() else {
             return;
         };
@@ -1771,6 +1787,10 @@ impl Editor {
         uniform: bool,
         no_snap: bool,
     ) {
+        if self.whitebox_drag.is_some() {
+            self.update_whitebox_drag(rect, p, symmetric, uniform, no_snap);
+            return;
+        }
         if let Some(d) = self.drag.as_mut() {
             d.primary_last_pos = p;
         }
@@ -2347,6 +2367,7 @@ impl Editor {
             }
             None => if mobile { full } else { panel },
         };
+        self.whitebox_sync_session();
         self.game.viewport_rect = rect;
         self.game.native_safe_insets = crate::android_bridge::play_safe_insets_for(ui.ctx());
         rustudio_render::grass_temporal::tick(&mut self.game.cam, ui.ctx());
@@ -2791,6 +2812,10 @@ impl Editor {
             }
         }
         let painter = ui.painter_at(rect);
+        // GPU selection/hover outlines are composited onto the 3D display
+        // texture; only do that when this egui frame rendered a fresh 3D frame
+        // (on a cached frame it would blend the outline a second time).
+        let outline_frame_before = self.game.renderer.as_ref().map(|r| r.frame_serial()).unwrap_or(0);
         self.game.show_wireframe = self.show_wireframe && !self.clean_view;
         if immersive {
             // Render at the real viewport's physical size (respecting user
@@ -2865,6 +2890,11 @@ impl Editor {
                 .extend(self.plugin_ui.core.collect_depth_tested_adornments(&self.game.doc));
         }
         self.game.finish_view_gui(&ctx, rect, dt);
+        let fresh_3d_frame = self
+            .game
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.frame_serial() != outline_frame_before);
         // The frame's rounded screen corners and cut-out, over the picture.
         if let (Some(v), Some(art)) = (&self.game.device, &frame_art) {
             crate::device_sim::frames::paint_over(&ui.painter_at(panel), v, art);
@@ -2902,23 +2932,6 @@ impl Editor {
         let (pressed, held) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
         if pressed {
             self.plugin_ui.press_taken = plugin_took;
-        }
-        if pressed && self.whitebox.pick_face && self.game.play.is_none() {
-            if let Some(p) = ctx.input(|i| i.pointer.press_origin()).or(pointer) {
-                let target = self
-                    .game
-                    .doc
-                    .selection
-                    .iter()
-                    .copied()
-                    .find(|&r| crate::whitebox::is_whitebox(&self.game.doc, r));
-                if let Some(r) = target {
-                    if let Some(face) = self.whitebox_face_at(rect, p, r) {
-                        self.whitebox.face = face;
-                    }
-                }
-            }
-            self.whitebox.pick_face = false;
         }
         let press_taken = self.plugin_ui.press_taken;
         if !held && !pressed {
@@ -2959,14 +2972,6 @@ impl Editor {
             self.part_comments.cursor_mode = false;
             ctx.request_repaint();
         }
-        if self.whitebox.pick_face
-            && !ctx.egui_wants_keyboard_input()
-            && !self.plugin_ui.has_text_focus()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.whitebox.pick_face = false;
-            ctx.request_repaint();
-        }
         if self.weld_place.is_some()
             && !ctx.egui_wants_keyboard_input()
             && !self.plugin_ui.has_text_focus()
@@ -2980,6 +2985,79 @@ impl Editor {
         let comment_pick = self.part_comments.cursor_mode;
         let weld_pick = self.weld_place.is_some();
         let modal_pick = picking_ref || inspecting_pixel || comment_pick || weld_pick;
+        // Whitebox edit / creation keys: H toggles edit mode, 1/2/3 pick the
+        // element mode, Esc clears the selection (or leaves edit mode / cancels
+        // placement), Enter finishes a Poly Shape, Backspace drops its last point.
+        if !modal_pick
+            && !in_game
+            && !driving
+            && self.drag.is_none()
+            && self.part_drag.is_none()
+            && self.marquee.is_none()
+            && self.whitebox_drag.is_none()
+            && !exclusive_user_plugin
+            && !ctx.egui_wants_keyboard_input()
+            && !self.plugin_ui.has_text_focus()
+        {
+            use crate::whitebox_edit::ElementMode;
+            if self.whitebox.armed.is_some() {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    self.whitebox_cancel_armed();
+                    ctx.request_repaint();
+                }
+                if self.whitebox.armed == Some(crate::whitebox_edit::Armed::Poly) {
+                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                        self.whitebox_finish_poly();
+                        ctx.request_repaint();
+                    }
+                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)) {
+                        if self.whitebox.poly_points.len() <= 1 {
+                            self.whitebox_cancel_armed();
+                        } else {
+                            self.whitebox.poly_points.pop();
+                            self.whitebox.poly_last_click = None;
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            } else if self.whitebox.editing && self.whitebox_target().is_some() {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::H)) {
+                    self.whitebox_toggle_edit();
+                    ctx.request_repaint();
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Num1)) {
+                    self.whitebox_set_mode(ElementMode::Vertex);
+                    ctx.request_repaint();
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Num2)) {
+                    self.whitebox_set_mode(ElementMode::Edge);
+                    ctx.request_repaint();
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Num3)) {
+                    self.whitebox_set_mode(ElementMode::Face);
+                    ctx.request_repaint();
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    if self.whitebox.selection.is_empty() {
+                        self.whitebox_exit_edit();
+                    } else {
+                        self.whitebox_clear_selection();
+                    }
+                    ctx.request_repaint();
+                }
+            } else if !self.whitebox.editing
+                && self
+                    .game
+                    .doc
+                    .selection
+                    .iter()
+                    .any(|&r| crate::whitebox::is_whitebox(&self.game.doc, r))
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::H))
+            {
+                self.whitebox_toggle_edit();
+                ctx.request_repaint();
+            }
+        }
         if !modal_pick
             && !in_game
             && self.tool == Tool::Lock
@@ -3195,12 +3273,28 @@ impl Editor {
                                 gizmo_touch_ids_used.push(id);
                             }
                         }
+                        if let Some(d) = self.whitebox_drag.as_mut().filter(|d| d.primary_touch == Some(id)) {
+                            d.primary_last_pos = pos;
+                            gizmo_touch_moved = true;
+                            gizmo_touch_ids_used.push(id);
+                        }
                     }
                     egui::TouchPhase::End | egui::TouchPhase::Cancel => {
                         let owned = self.drag.as_ref().is_some_and(|d| {
                             d.primary_touch == Some(id)
                                 || d.extra.as_ref().is_some_and(|e| e.touch_id == id)
                         });
+                        if self.whitebox_drag.as_ref().is_some_and(|d| d.primary_touch == Some(id)) {
+                            gizmo_touch_ids_used.push(id);
+                            if phase == egui::TouchPhase::Cancel {
+                                self.cancel_whitebox_drag();
+                            } else {
+                                self.finish_whitebox_drag();
+                            }
+                            if !self.mobile_ui.viewport_touches.is_empty() {
+                                self.mobile_ui.suppress_look_until_no_touches = true;
+                            }
+                        }
                         if owned {
                             gizmo_touch_ids_used.push(id);
                             self.release_gizmo_touch(rect, id);
@@ -3219,6 +3313,12 @@ impl Editor {
                     .as_ref()
                     .filter(|d| d.primary_touch.is_some())
                     .map(|d| d.primary_last_pos)
+                    .or_else(|| {
+                        self.whitebox_drag
+                            .as_ref()
+                            .filter(|d| d.primary_touch.is_some())
+                            .map(|d| d.primary_last_pos)
+                    })
                 {
                     self.update_drag_with_modifiers(rect, pos, ctrl, alt, shift);
                 }
@@ -3228,6 +3328,11 @@ impl Editor {
             {
                 self.finish_drag();
             }
+            if self.whitebox_drag.as_ref().is_some_and(|d| d.primary_touch.is_some())
+                && ctx.input(|i| !i.any_touches() && !i.pointer.any_down())
+            {
+                self.finish_whitebox_drag();
+            }
         } else if self.drag.as_ref().is_some_and(|d| d.primary_touch.is_some())
             && (ui_popup_open || customizing || driving)
         {
@@ -3235,6 +3340,7 @@ impl Editor {
         }
 
         let mouse_primary_active = (self.drag.as_ref().is_some_and(|d| d.primary_touch.is_none())
+            || self.whitebox_drag.as_ref().is_some_and(|d| d.primary_touch.is_none())
             || self.part_drag.is_some()
             || self.marquee.is_some())
             && ctx.input(|i| i.pointer.primary_down());
@@ -3280,6 +3386,7 @@ impl Editor {
             && !brushing
             && !modal_pick
             && self.drag.is_none()
+            && self.whitebox_drag.is_none()
             && self.pinch_scale.is_none()
         {
             if let Some(p) = ctx.input(|i| i.pointer.press_origin()).or(pointer) {
@@ -3293,6 +3400,9 @@ impl Editor {
                     self.mobile_ui.context_popover = None;
                     self.start_drag(rect, h, p);
                 } else if in_game || alt {
+                } else if self.whitebox_target().is_some() || self.whitebox.armed.is_some() {
+                    // Whitebox element editing and shape placement own the
+                    // left button: no free part drag and no marquee here.
                 } else if box_select_active {
                     self.mobile_ui.context_popover = None;
                     self.marquee = Some(p);
@@ -3342,9 +3452,12 @@ impl Editor {
                 .as_ref()
                 .map(|g| g.start)
                 .or_else(|| ctx.input(|i| i.pointer.interact_pos()))
-                .or_else(|| self.drag.as_ref().map(|d| d.primary_last_pos));
+                .or_else(|| self.drag.as_ref().map(|d| d.primary_last_pos))
+                .or_else(|| self.whitebox_drag.as_ref().map(|d| d.primary_last_pos));
             if let Some(p) = drag_pos {
-                if self.drag.as_ref().is_some_and(|d| d.primary_touch.is_none()) {
+                if self.drag.as_ref().is_some_and(|d| d.primary_touch.is_none())
+                    || self.whitebox_drag.as_ref().is_some_and(|d| d.primary_touch.is_none())
+                {
                     self.update_drag_with_modifiers(rect, p, ctrl, alt, shift);
                 } else if let Some(d) = self.part_drag.as_mut() {
                     // Shift held: no grid snapping (DraggerContext.shouldGridSnap).
@@ -3865,14 +3978,20 @@ impl Editor {
             self.finish_pinch_scale();
         }
         let mouse_drag_active = self.drag.as_ref().is_some_and(|d| d.primary_touch.is_none());
+        let wb_mouse_drag_active = self.whitebox_drag.as_ref().is_some_and(|d| d.primary_touch.is_none());
         let primary_down = ctx.input(|i| i.pointer.primary_down());
-        let finished_gizmo_drag = !primary_down && mouse_drag_active;
+        let finished_gizmo_drag = !primary_down && (mouse_drag_active || wb_mouse_drag_active);
         // Only finish mouse drags when LMB is actually released (pressing RMB for
         // camera rotation while holding LMB can fire `drag_stopped_by(Primary)` in
         // egui even though LMB is still held down).
-        if !primary_down && (mouse_drag_active || self.marquee.is_some() || self.part_drag.is_some()) {
+        if !primary_down
+            && (mouse_drag_active || wb_mouse_drag_active || self.marquee.is_some() || self.part_drag.is_some())
+        {
             if mouse_drag_active {
                 self.finish_drag();
+            }
+            if wb_mouse_drag_active {
+                self.finish_whitebox_drag();
             }
             if self.part_drag.is_some() {
                 self.finish_part_drag();
@@ -3896,7 +4015,29 @@ impl Editor {
         } else {
             pointer
         };
-        if primary_clicked && inspecting_pixel {
+        // Whitebox tools take the click before pixel inspect / object picking:
+        // an armed shape/poly tool drops geometry, and edit mode selects mesh
+        // elements. A click that leaves edit mode falls through to normal picking.
+        let mut whitebox_click_taken = false;
+        if primary_clicked
+            && !finished_gizmo_drag
+            && !suppress_click_after_long_press
+            && !customizing
+            && !in_game
+            && !press_taken
+            && !brushing
+        {
+            if let Some(p) = click_pointer.filter(|p| rect.contains(*p)) {
+                if self.whitebox.armed.is_some() {
+                    whitebox_click_taken = self.whitebox_click_armed(rect, p);
+                } else if self.whitebox_target().is_some() {
+                    whitebox_click_taken = self.whitebox_click_select(rect, p, shift, ctrl);
+                }
+            }
+        }
+        if whitebox_click_taken {
+            // Handled by the whitebox tool.
+        } else if primary_clicked && inspecting_pixel {
             if let Some(p) = click_pointer.filter(|p| rect.contains(*p)) {
                 if rect.width() > 0.0 && rect.height() > 0.0 {
                     let u = ((p.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
@@ -4126,6 +4267,12 @@ impl Editor {
             self.viewport_context_menu(ui, &resp);
         }
 
+        // Hovered whitebox element for this frame's highlight, and the
+        // crosshair while a shape / Poly Shape tool is armed.
+        self.update_whitebox_hover(rect, if in_game || over_ui_layer { None } else { pointer });
+        if self.whitebox.armed.is_some() && !in_game && !over_ui_layer && resp.hovered() && !plugin_owns_viewport {
+            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
         // ------------------------------------------------------- overlays
         self.game.scene.sync(&mut self.game.doc);
         let _overlays = rustudio_core::bench::scope("viewport_overlays");
@@ -4145,8 +4292,19 @@ impl Editor {
         let suppress_studio_selection = self.native_plugins_suppress_selection();
         if !self.clean_view && !suppress_studio_selection {
             let _s = rustudio_core::bench::scope("vp_selection_outline");
+            let edit_target = self.whitebox_target();
             if let Some(px_per_pt) = gpu_px_per_pt {
-                let refs = self.selected_parts_shared();
+                let mut refs = self.selected_parts_shared();
+                if edit_target.is_some() {
+                    // In whitebox edit mode the whole-part outline is replaced
+                    // by the element highlights drawn in the overlay pass.
+                    let filtered: Vec<Ref> = refs
+                        .iter()
+                        .copied()
+                        .filter(|&r| Some(r) != edit_target)
+                        .collect();
+                    refs = std::rc::Rc::new(filtered);
+                }
                 let stroke_px = crate::studio_settings::selection_outline_px();
                 if stroke_px > 0.0 && !refs.is_empty() {
                     let col = crate::studio_settings::color("Studio", "Select Color", theme::select());
@@ -4260,6 +4418,9 @@ impl Editor {
             show_hover
                 && !self.clean_view
                 && !plugin_owns_viewport
+                // Whitebox edit mode paints element highlights instead of a
+                // whole-part hover outline.
+                && self.whitebox_target().is_none()
                 && self.part_drag.is_none()
                 && self.drag.is_none()
                 && (!weld_pick || self.weld_place != Some(Some(h)))
@@ -4350,8 +4511,10 @@ impl Editor {
                     include_invisible: true,
                 });
             }
-            if let (Some(r), Some(rs)) = (self.game.renderer.as_mut(), self.game.render_state.as_ref()) {
-                r.draw_highlights_borrowed(rs, &gpu_outlines);
+            if fresh_3d_frame {
+                if let (Some(r), Some(rs)) = (self.game.renderer.as_mut(), self.game.render_state.as_ref()) {
+                    r.draw_highlights_borrowed(rs, &gpu_outlines);
+                }
             }
         }
         self.game.finish_pixel_inspect();
@@ -4667,7 +4830,9 @@ impl Editor {
         // handles, rotation handle, AnchorPoint, snap/gap guides, rulers, and inline text).
         if !self.clean_view {
             self.draw_gui_gizmos(&ctx, &painter, rect, pointer);
-            self.draw_whitebox_overlay(&painter, rect);
+            if !plugin_owns_viewport && self.marquee.is_none() {
+                self.draw_whitebox_edit_overlay(&painter, rect, pointer);
+            }
         }
         if !self.clean_view && self.ui.addon_host.has_viewport_overlays() {
             self.ui.addon_host.render_viewport_overlays(
@@ -4696,6 +4861,7 @@ impl Editor {
             let _s = rustudio_core::bench::scope("vp_view_selector");
             self.draw_drag_overlays(&painter, rect);
             self.draw_viewport_hud(ui, rect);
+            self.whitebox_toolbar_ui(ui, rect);
             self.draw_drag_hotkeys(&painter, rect);
             let author_name = self
                 .game
@@ -5051,82 +5217,6 @@ impl Editor {
                 cache.entries.remove(0);
             }
             cache.entries.push((key, edges, quick));
-        }
-    }
-
-    /// Exact face under a viewport position on a selected whitebox, matching
-    /// the polygon ids shown by `draw_whitebox_overlay` and used by the panel.
-    fn whitebox_face_at(&self, rect: Rect, p: Pos2, r: Ref) -> Option<usize> {
-        use rbx_dom_weak::types::Variant;
-        let ray = self.game.cam.ray(rect, p);
-        let sp = self.game.scene.get(r)?;
-        let (distance, hit_normal) = ray_scene_part(&self.game.doc, &ray, sp)?;
-        let Some(Variant::CFrame(cf)) = self.game.doc.prop(r, "CFrame") else { return None };
-        let mesh = crate::whitebox::editing_mesh(&self.game.doc, r).ok()?;
-        let xf = Xform::from_cframe(&cf);
-        let inv = xf.rot.transpose();
-        let local_hit = inv * (ray.at(distance) - xf.pos);
-        let local_normal = (inv * hit_normal).normalize_or_zero();
-        let mut best: Option<(f32, usize)> = None;
-        for face in 0..mesh.faces.len() {
-            let Ok(normal) = mesh.face_normal(face) else { continue };
-            let alignment = normal.dot(local_normal);
-            if alignment <= 0.5 || !mesh.face_contains(face, local_hit, 0.025).unwrap_or(false) {
-                continue;
-            }
-            let score = alignment;
-            if best.is_none_or(|(best_score, _)| score > best_score) {
-                best = Some((score, face));
-            }
-        }
-        best.map(|(_, face)| face)
-    }
-
-    /// Labels editable whitebox face centroids with their polygon indices. The
-    /// numeric face id is what the Whitebox panel and MCP editing tools use.
-    fn draw_whitebox_overlay(&self, painter: &egui::Painter, rect: Rect) {
-        use rbx_dom_weak::types::Variant;
-        for &r in &self.game.doc.selection {
-            if !crate::whitebox::is_whitebox(&self.game.doc, r) {
-                continue;
-            }
-            let (Some(Variant::CFrame(cf)), Ok(mesh)) = (
-                self.game.doc.prop(r, "CFrame"),
-                crate::whitebox::editing_mesh(&self.game.doc, r),
-            ) else {
-                continue;
-            };
-            let xf = Xform::from_cframe(&cf);
-            for face in 0..mesh.faces.len() {
-                let Ok(centre) = mesh.face_centroid(face) else { continue };
-                let Ok(normal) = mesh.face_normal(face) else { continue };
-                let centre = xf.apply(centre);
-                let world_normal = xf.rot * normal;
-                if world_normal.dot(self.game.cam.pos - centre) <= 0.0 {
-                    continue;
-                }
-                let edge = centre + world_normal * 0.75;
-                let (Some(a), Some(b)) = (self.game.cam.project(rect, centre), self.game.cam.project(rect, edge)) else { continue };
-                painter.line_segment([a, b], Stroke::new(1.5, Color32::from_rgb(255, 170, 64)));
-                painter.circle_filled(a, 4.0, Color32::from_rgb(255, 170, 64));
-                let text = face.to_string();
-                for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-                    painter.text(
-                        a + egui::vec2(dx + 7.0, dy - 7.0),
-                        egui::Align2::CENTER_CENTER,
-                        &text,
-                        egui::FontId::proportional(12.0),
-                        Color32::BLACK,
-                    );
-                }
-                painter.text(
-                    a + egui::vec2(7.0, -7.0),
-                    egui::Align2::CENTER_CENTER,
-                    text,
-                    egui::FontId::proportional(12.0),
-                    Color32::WHITE,
-                );
-            }
         }
     }
 
@@ -6163,6 +6253,11 @@ impl Editor {
             let unit = if drag.handle.tool == Tool::Rotate { "°" } else { " studs" };
             p.text(rect.min + Vec2::splat(10.0), egui::Align2::LEFT_TOP,
                 format!("{}: {:+.2}{unit}", drag.handle.tool.label(), drag.amount),
+                egui::FontId::proportional(13.0), theme::text());
+        }
+        if let Some(drag) = &self.whitebox_drag {
+            p.text(rect.min + Vec2::new(12.0, 44.0), egui::Align2::LEFT_TOP,
+                crate::whitebox_edit::drag_readout(drag),
                 egui::FontId::proportional(13.0), theme::text());
         }
         if !self.native_tool_loaded(crate::plugin_host::builtin_suite::VIEW_SELECTOR_ID)
