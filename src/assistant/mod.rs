@@ -423,6 +423,7 @@ enum WorkerCmd {
         universe_id: Option<u64>,
         messages: Vec<ApiMessage>,
         tools: Vec<api::ToolDefinition>,
+        project_notes: String,
     },
     CancelTurn {
         request_id: String,
@@ -1406,7 +1407,11 @@ impl Editor {
             let cfg = self.assistant.byok.clone();
             let tool_defs =
                 tools::byok_tool_definitions(mode == AssistantMode::Plan, has_roblox_session);
-            let system = byok::build_byok_system_prompt(mode == AssistantMode::Plan);
+            #[cfg(not(target_arch = "wasm32"))]
+            let project_notes = crate::agent_context::prompt_block(self);
+            #[cfg(target_arch = "wasm32")]
+            let project_notes = String::new();
+            let system = byok::build_byok_system_prompt(mode == AssistantMode::Plan, &project_notes);
 
             let Some(thread) = self.assistant.active_thread_mut() else {
                 return;
@@ -1527,6 +1532,10 @@ impl Editor {
             return;
         };
         let tool_defs = tools::tool_definitions(mode == AssistantMode::Plan);
+        #[cfg(not(target_arch = "wasm32"))]
+        let project_notes = crate::agent_context::prompt_block(self);
+        #[cfg(target_arch = "wasm32")]
+        let project_notes = String::new();
 
         let place_id = self
             .game
@@ -1596,6 +1605,7 @@ impl Editor {
             universe_id,
             messages: api_messages,
             tools: tool_defs,
+            project_notes,
         });
     }
 
@@ -2574,6 +2584,7 @@ fn run_worker(
                     universe_id,
                     messages,
                     tools: tool_defs,
+                    project_notes,
                 }) => {
                     // Make sure realtime is connected before posting the turn.
                     if rt.is_none() {
@@ -2600,7 +2611,7 @@ fn run_worker(
                     }
 
                     // Fetch & cache Roblox's official system prompt for this mode.
-                    let system = if let Some(cached) = prompt_cache.get(&mode) {
+                    let mut system = if let Some(cached) = prompt_cache.get(&mode) {
                         cached.clone()
                     } else {
                         let sp_req = SystemPromptRequest {
@@ -2617,6 +2628,7 @@ fn run_worker(
                             Err(_) => String::new(),
                         }
                     };
+                    system.push_str(&project_notes);
 
                     active_streams.insert(request_id.clone(), SequenceBuffer::new());
                     let req = CreateConversationRequest {
@@ -3113,6 +3125,7 @@ async fn run_web_worker(
                     universe_id,
                     messages,
                     tools: tool_defs,
+                    project_notes,
                 }) => {
                     if rt.is_none() {
                         match connect_web_rt(&session).await {
@@ -3131,7 +3144,7 @@ async fn run_web_worker(
                         }
                     }
 
-                    let system = if let Some(cached) = prompt_cache.get(&mode) {
+                    let mut system = if let Some(cached) = prompt_cache.get(&mode) {
                         cached.clone()
                     } else {
                         let sp_req = SystemPromptRequest {
@@ -3148,6 +3161,7 @@ async fn run_web_worker(
                             Err(_) => String::new(),
                         }
                     };
+                    system.push_str(&project_notes);
 
                     active_streams.insert(request_id.clone(), SequenceBuffer::new());
                     let req = CreateConversationRequest {

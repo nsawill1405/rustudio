@@ -502,6 +502,14 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::Path,
     },
     Opt {
+        key: "agent_memory_dir",
+        cat: "Assistant",
+        label: "Agent memory folder",
+        desc: "A folder of Markdown notes the built-in assistant and MCP agents can search and read. Empty = off.",
+        env: "RUSTUDIO_AGENT_MEMORY_DIR",
+        kind: OptKind::Path,
+    },
+    Opt {
         key: "live_data",
         cat: "Data",
         label: "Use live DataStores",
@@ -1793,6 +1801,20 @@ pub fn set_choice(key: &str, v: &str, default: &str) {
 pub fn set_path(key: &str, v: &str) {
     let t = v.trim();
     set(key, (!t.is_empty()).then(|| Value::String(t.to_string())));
+}
+
+/// Optional Markdown memory folder for rustudio's agents
+/// (`RUSTUDIO_AGENT_MEMORY_DIR` > saved `agent_memory_dir` > none).
+pub fn agent_memory_dir() -> Option<PathBuf> {
+    let raw = env("RUSTUDIO_AGENT_MEMORY_DIR").or_else(|| saved("agent_memory_dir")?.as_str().map(str::to_owned))?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return dirs::home_dir().map(|home| home.join(rest));
+    }
+    Some(PathBuf::from(raw))
 }
 
 /// Resolves a string addon selection (`env > saved > default`).

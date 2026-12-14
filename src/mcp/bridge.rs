@@ -127,6 +127,21 @@ impl Bridge {
         }
     }
 
+    fn forward(&mut self, method: &str, params: &J) -> Result<J, String> {
+        let w = self.window()?;
+        self.pid = w["pid"].as_u64();
+        let port = w["port"].as_u64().unwrap_or(0) as u16;
+        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let r = post(port, &self.token, &msg)?;
+        if let Some(res) = r.get("result") {
+            Ok(res.clone())
+        } else if let Some(e) = r.get("error") {
+            Err(format!("rustudio: {}", e["message"].as_str().unwrap_or("error")))
+        } else {
+            Err("rustudio sent an empty answer".into())
+        }
+    }
+
     fn handle(&mut self, msg: &J) -> Option<J> {
         let id = msg.get("id")?.clone();
         let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
@@ -135,11 +150,17 @@ impl Bridge {
             "initialize" => {
                 let asked = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or(PROTOCOL_VERSIONS[0]);
                 let version = PROTOCOL_VERSIONS.iter().find(|v| **v == asked).copied().unwrap_or(PROTOCOL_VERSIONS[0]);
+                let mut instructions = self
+                    .forward("initialize", &params)
+                    .ok()
+                    .and_then(|r| r.get("instructions").and_then(|i| i.as_str()).map(String::from))
+                    .unwrap_or_else(|| "Drives open Rustudio windows (a native Roblox Studio) live.".into());
+                instructions.push_str("\n\nThis stdio bridge keeps calls on one window: rustudio_windows lists them and rustudio_use_window picks one (else the only one, which the client then stays on).");
                 result(&id, json!({
                     "protocolVersion": version,
-                    "capabilities": { "tools": { "listChanged": false } },
+                    "capabilities": { "tools": { "listChanged": false }, "resources": { "listChanged": false } },
                     "serverInfo": { "name": "rustudio", "title": "Rustudio", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Drives open Rustudio windows (a native Roblox Studio) live: the place tree, properties, scripts, Luau in edit / Play, Output, screenshots, MicroProfiler & Luau script profiling, Play / Stop, place files, asset uploading and Team Create. Calls go to one window: rustudio_windows lists them, rustudio_use_window picks one (else the only one, which the client then stays on). Paths are GetFullName paths. On a live Team Create place writes reach every collaborator; script edits sync automatically in Live Scripting mode or become drafts when Collaborative Editing is enabled (team_create_commit_drafts, then team_create_wait).",
+                    "instructions": instructions,
                 }))
             }
             "ping" => result(&id, json!({})),
@@ -155,7 +176,10 @@ impl Bridge {
                 let r = self.call(name, &args);
                 result(&id, r)
             }
-            "resources/list" => result(&id, json!({ "resources": [] })),
+            "resources/list" | "resources/read" => match self.forward(method, &params) {
+                Ok(r) => result(&id, r),
+                Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": e } }),
+            },
             "prompts/list" => result(&id, json!({ "prompts": [] })),
             _ => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("Method not found: {method}") } }),
         })

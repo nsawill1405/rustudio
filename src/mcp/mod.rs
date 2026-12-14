@@ -951,7 +951,7 @@ impl crate::app::Editor {
         let pid = std::process::id();
         #[cfg(target_arch = "wasm32")]
         let pid = 0u32;
-        json!({
+        let mut out = json!({
             "pid": pid,
             "port": port,
             "url": url,
@@ -961,7 +961,16 @@ impl crate::app::Editor {
             "universe_id": doc.cloud.as_ref().map(|o| o.universe_id),
             "live": live.is_some(),
             "mode": self.mcp_mode(),
-        })
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            out["agent"] = crate::agent_context::session_json(self);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            out["ael"] = crate::ael::status_json(self);
+        }
+        out
     }
 }
 

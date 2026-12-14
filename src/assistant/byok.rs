@@ -315,7 +315,7 @@ fn config_path() -> Option<std::path::PathBuf> {
 }
 
 /// Builds a concise, high-signal system prompt for BYOK models with full Rustudio MCP access.
-pub fn build_byok_system_prompt(plan_mode: bool) -> String {
+pub fn build_byok_system_prompt(plan_mode: bool, project_notes: &str) -> String {
     let mode_guidance = if plan_mode {
         "You are currently in PLAN mode (read-only). Inspect the place thoroughly using read tools, ask clarifying questions with `ask_questions` if needed, and present a clear implementation plan using `finalize_plan` (and `update_plan`). Do not attempt mutating actions."
     } else {
@@ -329,7 +329,8 @@ pub fn build_byok_system_prompt(plan_mode: bool) -> String {
          - Prefer `multi_edit` for surgical edits to existing scripts, and `set_properties` / `create_instance` / `run_luau` for 3D scene edits.\n\
          - Use Luau best practices (strict types where helpful, `task.wait`/`task.spawn`, proper client/server separation, `ReplicatedStorage` RemoteEvents/RemoteFunctions).\n\
          - After making visual or gameplay changes, you can verify with `screenshot`, `play`, and `read_output`.\n\
-         - Keep responses clear, concise, and grounded in what you actually observed from tool outputs."
+         - Keep responses clear, concise, and grounded in what you actually observed from tool outputs.\n\
+         {project_notes}"
     )
 }
 

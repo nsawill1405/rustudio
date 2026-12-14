@@ -379,6 +379,34 @@ pub fn tool_definitions(plan_mode: bool) -> Vec<ToolDefinition> {
         ]);
     }
 
+    // rustudio's project workflow tools are read-only and execute locally; the
+    // official Assistant can use them even though they are not Studio-native.
+    for name in [
+        "agent_notes",
+        "agent_memory_search",
+        "agent_memory_read",
+        "ael_status",
+        "ael_scan",
+        "ael_map",
+        "ael_contract",
+        "ael_context",
+        "ael_check",
+        "scan_z_fighting",
+        "file_sync_status",
+    ] {
+        let Some(entry) = crate::mcp::tools::list().into_iter().find(|entry| entry.get("name").and_then(|v| v.as_str()) == Some(name)) else {
+            continue;
+        };
+        if tools.iter().any(|t| t.name == name) {
+            continue;
+        }
+        tools.push(ToolDefinition {
+            name: name.into(),
+            description: entry.get("description").and_then(|v| v.as_str()).unwrap_or("").into(),
+            input_schema: entry.get("inputSchema").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+        });
+    }
+
     tools
 }
 

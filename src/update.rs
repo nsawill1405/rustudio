@@ -15,8 +15,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// GitHub's latest release: never a draft or a pre-release, so a stable
-/// build is only ever offered stable releases.
-const FEED: &str = "https://api.github.com/repos/rustudio-org/rustudio/releases/latest";
+/// build is only ever offered stable releases. Release packaging can point a
+/// fork at its own feed with the compile-time `RUSTUDIO_UPDATE_FEED` variable.
+const FEED: &str = match option_env!("RUSTUDIO_UPDATE_FEED") {
+    Some(feed) => feed,
+    None => "https://api.github.com/repos/rustudio-org/rustudio/releases/latest",
+};
 /// Android early-release beta manifest hosted on web.rustudio.org.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const ANDROID_FEED: &str = "https://web.rustudio.org/android/latest.json";
@@ -535,8 +539,14 @@ struct Version {
     pre: (u8, u64),
 }
 
-fn version_of(tag: &str) -> Option<Version> {
+fn version_text(tag: &str) -> &str {
     let tag = tag.trim().trim_start_matches('v');
+    let start = tag.find(|c: char| c.is_ascii_digit()).unwrap_or(tag.len());
+    &tag[start..]
+}
+
+fn version_of(tag: &str) -> Option<Version> {
+    let tag = version_text(tag);
     let tag = tag.split('+').next()?;
     let (core, pre) = match tag.split_once('-') {
         Some((core, pre)) => (core, Some(pre)),
@@ -608,7 +618,7 @@ fn check() -> Result<Option<Release>, String> {
         let asset = asset_suffix().and_then(|suf| assets.iter().find(|(n, _)| n.ends_with(suf)).cloned());
         let sums = assets.iter().find(|(n, _)| n == "SHA256SUMS").map(|(_, u)| u.clone());
         Ok(Some(Release {
-            version: tag.trim_start_matches('v').to_string(),
+            version: version_text(tag).to_string(),
             page: feed["html_url"].as_str().unwrap_or("https://github.com/rustudio-org/rustudio/releases").to_string(),
             version_code: 0,
             notes: None,
@@ -894,6 +904,8 @@ mod tests {
         assert_eq!(core("v1.2.3-rc1"), Some([1, 2, 3]));
         assert!(version_of("v0.2.0") > version_of("v0.1.9"));
         assert!(version_of("v0.10.0") > version_of("v0.9.0"));
+        assert_eq!(version_of("macos-v0.11.2"), version_of("v0.11.2"));
+        assert_eq!(version_text("macos-v0.11.2"), "0.11.2");
         assert_eq!(version_of("latest"), None);
         assert_eq!(version_of("0.1"), None);
     }

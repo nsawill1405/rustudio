@@ -39,15 +39,77 @@ pub struct Plan {
     pub notes: Vec<String>,
 }
 
-/// The project file for `p`: itself, or the folder's default.project.json
-/// (else its only *.project.json).
+pub const SCRIPT_SYNC_PROJECT: &str = ".rustudio-script-sync.project.json";
+
+fn service_dirs(root: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(root)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().is_dir())
+                .filter_map(|e| e.file_name().to_str().map(String::from))
+                .filter(|n| project::is_service(n))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// A plain Script Sync folder: service folders at it, or at its `src/`.
+fn script_sync_root(dir: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let direct = service_dirs(dir);
+    if !direct.is_empty() {
+        return Some((dir.to_path_buf(), direct));
+    }
+    let src = dir.join("src");
+    let nested = service_dirs(&src);
+    (!nested.is_empty()).then(|| (src, nested))
+}
+
+/// Writes the small project file rustudio uses to attach a plain Script Sync
+/// folder. The file only maps service folders; scripts inside them use the
+/// normal file rules, so `AGENTS.md.luau` still becomes a ModuleScript named
+/// `AGENTS.md`.
+pub fn ensure_script_sync_project(dir: &Path) -> Result<PathBuf, String> {
+    let Some((root, services)) = script_sync_root(dir) else {
+        return Err(format!(
+            "{} has no *.project.json and is not a plain Script Sync folder (expected service folders such as ReplicatedStorage or ServerScriptService, optionally under src/)",
+            dir.display()
+        ));
+    };
+    let file = root.join(SCRIPT_SYNC_PROJECT);
+    let name = dir.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).unwrap_or("script-sync");
+    let mut tree = json!({ "$className": "DataModel" });
+    for service in &services {
+        tree[service] = json!({ "$path": service });
+    }
+    let project = json!({
+        "name": name,
+        "rustudioScriptSync": true,
+        "tree": tree,
+    });
+    let text = serde_json::to_string_pretty(&project).unwrap_or_default() + "\n";
+    if std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
+        let tmp = root.join(format!("{SCRIPT_SYNC_PROJECT}.tmp"));
+        std::fs::write(&tmp, &text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &file).map_err(|e| format!("{}: {e}", file.display()))?;
+    }
+    Ok(file)
+}
+
+/// The project file for `p`: itself, the folder's default.project.json (else
+/// its only *.project.json), or a generated service-folder mapping for a
+/// plain Script Sync folder.
 pub fn project_file(p: &Path) -> Result<PathBuf, String> {
     if p.is_dir() {
         let files = project::project_files(p);
+        if files.len() == 1 && project::name_of(&files[0]) == SCRIPT_SYNC_PROJECT {
+            return ensure_script_sync_project(p);
+        }
         return match files.iter().find(|f| project::name_of(f) == "default.project.json").or(files.first()) {
             Some(f) if files.len() == 1 || project::name_of(f) == "default.project.json" => Ok(f.clone()),
             Some(_) => Err(format!("{} has several project files ({}); name one", p.display(), files.iter().map(|f| project::name_of(f)).collect::<Vec<_>>().join(", "))),
-            None => Err(format!("{} has no *.project.json", p.display())),
+            None => ensure_script_sync_project(p),
         };
     }
     if p.is_file() {
@@ -313,6 +375,60 @@ mod tests {
         // Applied again: nothing left to do.
         let again = plan(&doc, &tree, true);
         assert!(again.steps.is_empty(), "{}", report(&doc, &again));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod script_sync_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    fn tempdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rustudio-script-sync-test-{}-{}-{name}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn plain_script_sync_folder_generates_service_mapping() {
+        let dir = tempdir("direct");
+        std::fs::create_dir_all(dir.join("ReplicatedStorage")).unwrap();
+        std::fs::write(dir.join("ReplicatedStorage/AGENTS.md.luau"), "return 'notes'\n").unwrap();
+        let file = project_file(&dir).unwrap();
+        assert_eq!(file.file_name().unwrap(), SCRIPT_SYNC_PROJECT);
+        let (tree, warnings) = read(&file).unwrap();
+        assert!(warnings.is_empty());
+        let service = tree.children.iter().find(|c| c.name == "ReplicatedStorage").unwrap();
+        let module = service.children.iter().find(|c| c.name == "AGENTS.md").unwrap();
+        assert_eq!(module.class, "ModuleScript");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn script_sync_services_can_live_under_src() {
+        let dir = tempdir("src");
+        std::fs::create_dir_all(dir.join("src/ServerScriptService")).unwrap();
+        let file = project_file(&dir).unwrap();
+        assert_eq!(file.parent().unwrap(), std::fs::canonicalize(dir.join("src")).unwrap_or_else(|_| dir.join("src")));
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(text.contains("ServerScriptService"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rojo_projects_still_win() {
+        let dir = tempdir("rojo");
+        std::fs::write(dir.join("default.project.json"), r#"{"name":"x","tree":{"$className":"DataModel"}}"#).unwrap();
+        std::fs::create_dir_all(dir.join("ReplicatedStorage")).unwrap();
+        assert_eq!(project_file(&dir).unwrap().file_name().unwrap(), "default.project.json");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

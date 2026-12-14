@@ -18,6 +18,10 @@
 //! `src/main.rs` is the GUI entry point and calls [`run`].
 
 pub mod addons;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod ael;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agent_context;
 pub mod android_bridge;
 pub mod anim_editor;
 pub mod bee_animate;
@@ -76,6 +80,7 @@ pub mod drafts_panel;
 pub mod live_drafts;
 pub mod live_sync;
 pub mod mcp;
+pub mod zfight;
 pub mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_sync;
