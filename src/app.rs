@@ -3228,6 +3228,53 @@ impl Editor {
         self.select_created(vec![r]);
     }
 
+    /// Inserts a Fragua-compatible custom type as its backing engine class.
+    /// The type stays data in the place, so the same instance is understood
+    /// by the bundled Fragua plugin and by Roblox Studio with Fragua loaded.
+    pub fn insert_custom_type(&mut self, type_id: &str, parent: Ref) -> Result<Ref, String> {
+        let defs = crate::custom_types::list(&self.game.doc);
+        let def = defs
+            .iter()
+            .find(|d| d.id == type_id)
+            .ok_or_else(|| format!("Unknown custom type {type_id}"))?
+            .clone();
+        let backing = crate::custom_types::backing_class(&defs, type_id)
+            .ok_or_else(|| format!("Custom type {type_id} has no backing class"))?;
+        if !doc::is_creatable(&backing) || !doc::editor_visible(&backing) {
+            return Err(format!("Custom type {type_id} backs onto non-creatable class {backing}"));
+        }
+        let mut b = InstanceBuilder::new(&backing).with_name(def.name);
+        if doc::is_a(&backing, "BasePart") {
+            let size = Vec3::from(mech::NEW_PART_SIZE);
+            let pos = self.spawn_point(size);
+            b = b
+                .with_property("Anchored", true)
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(size.x, size.y, size.z))
+                .with_property(
+                    "CFrame",
+                    rbx_dom_weak::types::CFrame::new(rustudio_core::math::rv3(pos), rbx_dom_weak::types::Matrix3::identity()),
+                );
+        }
+        b = apply_insert_gui_defaults(&backing, b);
+        let (attrs, tags, references) = crate::custom_types::instance_properties(&defs, type_id, &backing);
+        b = b
+            .with_property("Attributes", rbx_dom_weak::types::Variant::Attributes(attrs))
+            .with_property("Tags", rbx_dom_weak::types::Variant::Tags(tags));
+        let r = self.game.doc.insert(parent, b);
+        for property in references {
+            let mut managed = rbx_dom_weak::types::Attributes::new();
+            managed.insert(crate::custom_types::MANAGED_ATTRIBUTE.into(), rbx_dom_weak::types::Variant::Bool(true));
+            self.game.doc.insert(
+                r,
+                InstanceBuilder::new("ObjectValue")
+                    .with_name(format!("{}{property}", crate::custom_types::REFERENCE_PREFIX))
+                    .with_property("Attributes", rbx_dom_weak::types::Variant::Attributes(managed)),
+            );
+        }
+        self.select_created(vec![r]);
+        Ok(r)
+    }
+
     pub(crate) fn has_selected_parts(&self) -> bool {
         !self.selected_parts_shared().is_empty()
     }
@@ -7709,6 +7756,41 @@ mod insert_gui_tests {
         doc.selection = vec![frame];
         assert_eq!(super::paste_target_for(&doc, false), sg);
         assert_eq!(super::paste_target_for(&doc, true), frame);
+    }
+
+    #[test]
+    fn insert_custom_type_makes_tagged_backing_instance() {
+        let mut app = super::RustudioApp::new_in(
+            &egui::Context::default(), None, None, None, super::Harness::test_empty(), false,
+        );
+        let ed = &mut app.ed;
+        ed.new_place();
+        let root = ed.game.doc.dom.root_ref();
+        let ss = ed.game.doc.find_child(root, "ServerStorage").unwrap();
+        let fragua = ed.game.doc.insert(ss, InstanceBuilder::new("Folder").with_name("Fragua"));
+        let types = ed.game.doc.insert(fragua, InstanceBuilder::new("Folder").with_name("Types"));
+        let source = r#"return [[{"id":"Zombie","name":"Zombie","extends":"Humanoid","properties":[{"name":"IsHostile","valueType":"boolean","default":true},{"name":"Target","valueType":"FraguaInstance","default":{"__typeof":"ObjectReference","property":"Target"}}]}]]"#;
+        ed.game.doc.insert(types, InstanceBuilder::new("ModuleScript").with_name("Zombie").with_property("Source", source));
+
+        let ws = ed.game.doc.workspace().unwrap();
+        let r = ed.insert_custom_type("Zombie", ws).unwrap();
+        let inst = ed.game.doc.dom.get_by_ref(r).unwrap();
+        assert_eq!(inst.class, "Humanoid");
+        assert_eq!(inst.name, "Zombie");
+        let attrs = match ed.game.doc.prop(r, "Attributes") {
+            Some(Variant::Attributes(attrs)) => attrs,
+            _ => panic!("missing attributes"),
+        };
+        assert!(matches!(attrs.get(crate::custom_types::TYPE_ATTR), Some(Variant::String(id)) if id == "Zombie"));
+        assert!(matches!(attrs.get("IsHostile"), Some(Variant::Bool(true))));
+        let tags = match ed.game.doc.prop(r, "Tags") {
+            Some(Variant::Tags(tags)) => tags,
+            _ => panic!("missing tags"),
+        };
+        assert!(tags.iter().any(|t| t == crate::custom_types::TAG));
+        assert!(inst.children().iter().any(|c| {
+            ed.game.doc.dom.get_by_ref(*c).is_some_and(|i| i.class == "ObjectValue" && i.name == "_FraguaRef_Target")
+        }));
     }
 
     #[test]

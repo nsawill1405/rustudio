@@ -2025,11 +2025,42 @@ impl Editor {
         }
     }
 
+    /// One-click export plus Git/GitHub setup, using numbered folders so a
+    /// second project with the same place name never overwrites the first.
+    fn quick_project_bootstrap(&mut self) {
+        self.game.sync_camera_to_doc();
+        let opts = crate::project_bootstrap::BootstrapOptions {
+            parent: crate::project_bootstrap::default_parent(&self.game.doc),
+            name: crate::project_bootstrap::default_name(&self.game.doc),
+            github: true,
+            private: true,
+        };
+        match crate::project_bootstrap::bootstrap(&self.game.doc, &opts) {
+            Ok(report) => {
+                if let Err(e) = self.file_sync_attach(&report.export.project_file, Initial::Place) {
+                    self.error(format!(
+                        "Created {}, but File Sync couldn't attach it: {e}",
+                        report.dir.display()
+                    ));
+                }
+                self.info(format!("Project created at {}", report.dir.display()));
+                if !report.warnings.is_empty() {
+                    self.warn(format!("Project setup finished with warnings: {}", report.warnings.join("; ")));
+                }
+                if let Some(remote) = report.github_remote {
+                    self.info(format!("Project pushed to {remote}"));
+                }
+            }
+            Err(e) => self.error(format!("Project setup failed: {e}")),
+        }
+    }
+
     /// Not attached: modern Attach Project card, Recent Projects card, and Create New Project card.
     fn file_sync_attach_view(&mut self, ui: &mut egui::Ui) {
         let mut browse = false;
         let mut do_attach: Option<std::path::PathBuf> = None;
         let mut open_export = false;
+        let mut quick_bootstrap = false;
         let blocked = self.file_sync_blocked();
         let dark = theme::is_dark();
 
@@ -2235,7 +2266,7 @@ impl Editor {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Export this place's scripts into a new Rojo / Argon folder and attach it automatically.",
+                                "Export every standard service folder, set up Git and GitHub, and attach live sync automatically.",
                             )
                             .size(11.5)
                             .color(theme::text_dim()),
@@ -2246,15 +2277,23 @@ impl Editor {
             });
             ui.add_space(8.0);
             ui.add_enabled_ui(blocked.is_none(), |ui| {
-                if icon_chip_btn(ui, "folder-plus", "Save as Project Folder…").clicked() {
-                    open_export = true;
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if icon_chip_btn(ui, "folder-plus", "Full Project + GitHub").clicked() {
+                        quick_bootstrap = true;
+                    }
+                    if icon_chip_btn(ui, "folder-open", "Custom Export…").clicked() {
+                        open_export = true;
+                    }
+                });
             });
         });
 
         if let Some(p) = do_attach {
             self.file_sync.pick = p.display().to_string();
             self.file_sync_try_attach(&p);
+        }
+        if quick_bootstrap {
+            self.quick_project_bootstrap();
         }
         if open_export {
             self.open_export_dialog_attach();

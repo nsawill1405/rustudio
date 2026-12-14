@@ -74,6 +74,7 @@ pub mod fidelity;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod engine_tables;
 pub mod icons;
+pub mod custom_types;
 mod window_chrome;
 pub mod bytecode_panel;
 pub mod drafts_panel;
@@ -106,6 +107,8 @@ pub mod project;
 pub mod project_config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_export;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod project_bootstrap;
 mod asset_bundle;
 mod mesh_export;
 #[cfg(not(target_arch = "wasm32"))]
