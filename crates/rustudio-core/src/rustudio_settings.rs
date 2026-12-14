@@ -1812,7 +1812,7 @@ pub fn agent_memory_dir() -> Option<PathBuf> {
         return None;
     }
     if let Some(rest) = raw.strip_prefix("~/") {
-        return dirs::home_dir().map(|home| home.join(rest));
+        return Some(crate::paths::home().join(rest));
     }
     Some(PathBuf::from(raw))
 }
