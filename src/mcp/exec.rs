@@ -65,38 +65,56 @@ fn usize_arg(a: &J, k: &str) -> R<usize> {
         .ok_or_else(|| format!("missing or invalid {k} (a non-negative integer)"))
 }
 
+fn usize_array_arg(a: &J, k: &str) -> R<Vec<usize>> {
+    a.get(k)
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("missing \"{k}\" (array of element indices)"))?
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .map(|n| n as usize)
+                .ok_or_else(|| format!("{k} entries must be non-negative integers"))
+        })
+        .collect()
+}
+
+/// Reads the shape library options shared by `whitebox_create`, `whitebox_edit`
+/// booleans and cutters: `sides`, `rings`, `steps`, `wall`, `points`, `height`.
 fn whitebox_shape(a: &J) -> R<crate::whitebox::Mesh> {
     let size = vec3_arg(a, "size", Vec3::splat(4.0))?;
-    if size.cmplt(Vec3::splat(0.001)).any() {
-        return Err("size components must be at least 0.001".into());
+    let mut opts = crate::whitebox::ShapeOptions::default();
+    if let Some(v) = num(a, "sides") {
+        opts.sides = v.round() as usize;
     }
-    match s(a, "shape").unwrap_or("box") {
-        "box" | "cube" => Ok(crate::whitebox::cube(size)),
-        "wedge" | "ramp" => Ok(crate::whitebox::wedge(size)),
-        "cylinder" => crate::whitebox::cylinder(
-            size,
-            num(a, "sides").unwrap_or(16.0).clamp(3.0, 128.0) as usize,
-        ),
-        "prism" | "polyshape" => {
-            let points = a
-                .get("points")
-                .and_then(|p| p.as_array())
-                .ok_or("prism needs points: [[x, z], …]")?;
-            let mut pts = Vec::new();
-            for p in points {
-                let xy = p.as_array().ok_or("points entries are [x, z]")?;
-                if xy.len() != 2 {
-                    return Err("points entries are [x, z]".into());
-                }
-                pts.push([
-                    xy[0].as_f64().ok_or("points entries are numeric [x, z]")? as f32,
-                    xy[1].as_f64().ok_or("points entries are numeric [x, z]")? as f32,
-                ]);
+    if let Some(v) = num(a, "rings") {
+        opts.rings = v.round() as usize;
+    }
+    if let Some(v) = num(a, "steps") {
+        opts.steps = v.round() as usize;
+    }
+    if let Some(v) = num(a, "wall") {
+        opts.wall = v as f32;
+    }
+    if let Some(points) = a.get("points").and_then(|p| p.as_array()) {
+        for p in points {
+            let xy = p.as_array().ok_or("points entries are [x, z]")?;
+            if xy.len() != 2 {
+                return Err("points entries are [x, z]".into());
             }
-            crate::whitebox::prism(&pts, num(a, "height").unwrap_or(size.y as f64) as f32)
+            opts.points.push([
+                xy[0].as_f64().ok_or("points entries are numeric [x, z]")? as f32,
+                xy[1].as_f64().ok_or("points entries are numeric [x, z]")? as f32,
+            ]);
         }
-        other => Err(format!("unknown whitebox shape {other:?}")),
     }
+    let kind = s(a, "shape").unwrap_or("box");
+    if matches!(kind, "prism" | "polyshape" | "poly") {
+        if opts.points.is_empty() {
+            return Err("prism needs points: [[x, z], …]".into());
+        }
+        return crate::whitebox::prism(&opts.points, num(a, "height").unwrap_or(size.y as f64) as f32);
+    }
+    crate::whitebox::shape(kind, size, &opts)
 }
 
 fn path_arg(a: &J, k: &str) -> R<PathBuf> {
@@ -1068,11 +1086,38 @@ impl Editor {
                 usize_arg(a, "face")?,
                 num(a, "distance").ok_or("missing \"distance\"")? as f32,
             )?,
+            "extrude_faces" => {
+                let faces = usize_array_arg(a, "faces")?;
+                mesh.extrude_faces(&faces, num(a, "distance").ok_or("missing \"distance\"")? as f32)?;
+            }
             "inset_face" => {
                 mesh.inset_face(
                     usize_arg(a, "face")?,
                     num(a, "factor").ok_or("missing \"factor\"")? as f32,
                 )?;
+            }
+            "inset_faces" => {
+                let faces = usize_array_arg(a, "faces")?;
+                let amount = num(a, "amount").ok_or("missing \"amount\"")? as f32;
+                let percent = flag(a, "as_percentage", false);
+                mesh.inset_faces(&faces, amount, percent)?;
+            }
+            "subdivide_faces" => {
+                let faces = usize_array_arg(a, "faces")?;
+                let steps = num(a, "steps").unwrap_or(1.0).round().max(1.0) as usize;
+                mesh.subdivide_faces(&faces, steps)?;
+            }
+            "delete_faces" => {
+                let faces = usize_array_arg(a, "faces")?;
+                mesh.delete_faces(&faces)?;
+            }
+            "flip_faces" => {
+                let faces = usize_array_arg(a, "faces")?;
+                mesh.flip_faces(&faces)?;
+            }
+            "merge_faces" => {
+                let faces = usize_array_arg(a, "faces")?;
+                mesh.merge_faces(&faces)?;
             }
             "move_vertices" => {
                 let vertices = a

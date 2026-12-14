@@ -378,6 +378,8 @@ pub struct Editor {
     pub file_sync: crate::file_sync::FileSync,
     /// ProBuilder-style whitebox panel state.
     pub whitebox: crate::whitebox_ui::WhiteboxPanel,
+    /// Live gizmo drag transforming selected whitebox elements (src/whitebox_edit.rs).
+    pub whitebox_drag: Option<crate::whitebox_edit::WhiteboxDrag>,
     /// The Terrain Editor's tools and settings.
     pub terrain_ed: crate::terrain_editor::TerrainEditor,
     /// The Toolbox panel's state (src/toolbox), kept while it is hidden.
@@ -899,6 +901,7 @@ impl RustudioApp {
             assistant: Default::default(),
             file_sync: Default::default(),
             whitebox: Default::default(),
+            whitebox_drag: None,
             terrain_ed: Default::default(),
             toolbox: Default::default(),
             asset_manager: Default::default(),
@@ -3744,6 +3747,20 @@ impl Editor {
     }
 
     pub fn run_action(&mut self, a: &str) {
+        // ProBuilder-style whitebox actions (ribbon, shortcuts, --action, MCP
+        // ui_action): toggle edit mode, element modes, mesh edits, placement.
+        if a.starts_with("whitebox_") && self.whitebox_action_dispatch(a) {
+            return;
+        }
+        if a == "whitebox" || a == "panel_whitebox" {
+            self.ui.panel_requests.push((Tab::Whitebox, Some(true)));
+            return;
+        }
+        // Whitebox edit mode: Delete removes the selected mesh faces instead of
+        // deleting the whole union instance.
+        if a == "delete" && self.whitebox_delete_shortcut() {
+            return;
+        }
         // A Terrain Editor Region tool has Copy, Cut, Paste, Duplicate and Delete.
         if self.native_tool_loaded(crate::plugin_host::builtin_suite::TERRAIN_EDITOR_ID)
             && self.terrain_ed.tool.is_some_and(crate::terrain_editor::Tool::is_region)

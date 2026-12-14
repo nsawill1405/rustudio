@@ -174,7 +174,33 @@ impl Editor {
             "controller_emulator" => (true, Some(self.device_sim.controller)),
             a if a.starts_with("device:") || a.starts_with("device_form:") => (self.device_sim.shown || edit, None),
             a if a.starts_with("device_") => (self.device_sim.shown, None),
-            "whitebox" => (true, open("Whitebox")),
+            "whitebox" | "panel_whitebox" => (true, open("Whitebox")),
+            "whitebox_toggle" => (true, Some(self.whitebox.editing)),
+            "whitebox_vertex" => (true, Some(self.whitebox.editing && self.whitebox.mode == crate::whitebox_edit::ElementMode::Vertex)),
+            "whitebox_edge" => (true, Some(self.whitebox.editing && self.whitebox.mode == crate::whitebox_edit::ElementMode::Edge)),
+            "whitebox_face" => (true, Some(self.whitebox.editing && self.whitebox.mode == crate::whitebox_edit::ElementMode::Face)),
+            "whitebox_extrude" => (self.whitebox_action_enabled(crate::whitebox_edit::WhiteboxAction::Extrude), None),
+            "whitebox_inset" => (self.whitebox_action_enabled(crate::whitebox_edit::WhiteboxAction::Inset), None),
+            "whitebox_subdivide" => (self.whitebox_action_enabled(crate::whitebox_edit::WhiteboxAction::Subdivide), None),
+            "whitebox_delete_faces" => (self.whitebox_action_enabled(crate::whitebox_edit::WhiteboxAction::DeleteFaces), None),
+            "whitebox_flip" => (self.whitebox_action_enabled(crate::whitebox_edit::WhiteboxAction::FlipNormals), None),
+            "whitebox_merge" => (self.whitebox_action_enabled(crate::whitebox_edit::WhiteboxAction::MergeFaces), None),
+            "whitebox_weld" => (self.whitebox_action_enabled(crate::whitebox_edit::WhiteboxAction::WeldVertices), None),
+            "whitebox_select_all" => (self.whitebox_action_enabled(crate::whitebox_edit::WhiteboxAction::SelectAll), None),
+            "whitebox_clear_selection" => (self.whitebox_action_enabled(crate::whitebox_edit::WhiteboxAction::ClearSelection), None),
+            "whitebox_grow" => (self.whitebox_action_enabled(crate::whitebox_edit::WhiteboxAction::GrowSelection), None),
+            "whitebox_shrink" => (self.whitebox_action_enabled(crate::whitebox_edit::WhiteboxAction::ShrinkSelection), None),
+            "whitebox_arm" | "whitebox_create_centre" => (edit, None),
+            "whitebox_poly" | "whitebox_cancel_armed" => (edit, Some(self.whitebox.armed.is_some())),
+            "whitebox_boolean" => (
+                edit && self
+                    .game
+                    .doc
+                    .selection
+                    .iter()
+                    .any(|&r| crate::whitebox::is_whitebox(&self.game.doc, r)),
+                None,
+            ),
             "microprofiler" => (true, open("MicroProfiler")),
             a if a.starts_with("toolbox:") => (
                 self.native_tool_loaded(crate::plugin_host::builtin_suite::TOOLBOX_ID),
@@ -640,6 +666,9 @@ impl Editor {
             "asset_manager" => self.ui.panel_requests.push((Tab::AssetManager, None)),
             "file_sync" => self.ui.panel_requests.push((Tab::FileSync, Some(true))),
             "whitebox" => self.ui.panel_requests.push((Tab::Whitebox, Some(true))),
+            a if a.starts_with("whitebox_") => {
+                self.whitebox_action_dispatch(a);
+            }
             "microprofiler" => self.ui.panel_requests.push((Tab::Profiler, None)),
             "controller_emulator" => self.run_action("device_controller"),
             // (the Device Simulator's bar and menus: --action too)

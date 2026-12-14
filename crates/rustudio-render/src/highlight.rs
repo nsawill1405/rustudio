@@ -234,6 +234,13 @@ pub struct HighlightPass {
     all: wgpu::RenderPipeline,
     all_1x: wgpu::RenderPipeline,
     visible: wgpu::RenderPipeline,
+    /// Back-face-culled variants for meshes the scene draws one-sided
+    /// (DoubleSided off, built-in shapes): without them the silhouette mask
+    /// includes back faces the scene never draws, leaving ghost highlights
+    /// floating in mid-air when seen from behind.
+    all_back: wgpu::RenderPipeline,
+    all_1x_back: wgpu::RenderPipeline,
+    visible_back: wgpu::RenderPipeline,
     dist_h: wgpu::RenderPipeline,
     comp: wgpu::RenderPipeline,
     dist_h_layout: wgpu::BindGroupLayout,
@@ -326,7 +333,7 @@ impl HighlightPass {
                 attributes: &wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4],
             }),
         ];
-        let mask_pipe = |label: &str, writes: wgpu::ColorWrites, depth_test: bool, count: u32| {
+        let mask_pipe = |label: &str, writes: wgpu::ColorWrites, depth_test: bool, count: u32, cull: Option<wgpu::Face>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&mask_pl),
@@ -336,7 +343,7 @@ impl HighlightPass {
                     compilation_options: Default::default(),
                     buffers: &vbuf,
                 },
-                primitive: wgpu::PrimitiveState::default(),
+                primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
                 depth_stencil: depth_test.then(|| wgpu::DepthStencilState {
                     format: depth,
                     depth_write_enabled: Some(false),
@@ -357,13 +364,20 @@ impl HighlightPass {
                 cache: crate::pipeline_cache::current(),
             })
         };
-        let all = mask_pipe("highlight mask", wgpu::ColorWrites::RED, false, samples);
+        let all = mask_pipe("highlight mask", wgpu::ColorWrites::RED, false, samples, None);
+        let all_back = mask_pipe("highlight mask culled", wgpu::ColorWrites::RED, false, samples, Some(wgpu::Face::Back));
         let all_1x = if samples == 1 {
             all.clone()
         } else {
-            mask_pipe("highlight mask 1x", wgpu::ColorWrites::RED, false, 1)
+            mask_pipe("highlight mask 1x", wgpu::ColorWrites::RED, false, 1, None)
         };
-        let visible = mask_pipe("highlight visible mask", wgpu::ColorWrites::GREEN, true, samples);
+        let all_1x_back = if samples == 1 {
+            all_back.clone()
+        } else {
+            mask_pipe("highlight mask 1x culled", wgpu::ColorWrites::RED, false, 1, Some(wgpu::Face::Back))
+        };
+        let visible = mask_pipe("highlight visible mask", wgpu::ColorWrites::GREEN, true, samples, None);
+        let visible_back = mask_pipe("highlight visible mask culled", wgpu::ColorWrites::GREEN, true, samples, Some(wgpu::Face::Back));
         let dist_h = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("highlight dist h"),
             layout: Some(&dist_h_pl),
@@ -416,6 +430,9 @@ impl HighlightPass {
             all,
             all_1x,
             visible,
+            all_back,
+            all_1x_back,
+            visible_back,
             dist_h,
             comp,
             dist_h_layout,
@@ -634,26 +651,33 @@ impl HighlightPass {
             if w == 0 || h_rect == 0 {
                 continue;
             }
-            let draw_meshes = |pass: &mut wgpu::RenderPass| {
+            // Meshes the scene draws one-sided must also be culled in the
+            // silhouette mask; CSG and two-sided meshes keep both faces.
+            let slot_culls_back = |slot: usize| -> bool {
+                slot < crate::render::BUILTIN_MESHES
+                    || meshes.get(slot).is_some_and(|m| m.cull == Some(true))
+            };
+            let draw_meshes = |pass: &mut wgpu::RenderPass, plain: &wgpu::RenderPipeline, culled: &wgpu::RenderPipeline| {
                 pass.set_bind_group(0, &self.params_bg, &off);
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     pass.set_vertex_buffer(1, self.insts.slice(..));
-                    for &(mesh_slot, ref range) in runs {
-                        let start = base + range.start;
-                        let end = base + range.end;
-                        if end > start {
-                            meshes[mesh_slot].draw(pass, start..end);
-                        }
-                    }
                 }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    for &(mesh_slot, ref range) in runs {
+                for &(mesh_slot, ref range) in runs {
+                    let start = base + range.start;
+                    let end = base + range.end;
+                    if end <= start {
+                        continue;
+                    }
+                    pass.set_pipeline(if slot_culls_back(mesh_slot) { culled } else { plain });
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        meshes[mesh_slot].draw(pass, start..end);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = (start, end);
                         let count = range.end - range.start;
-                        if count == 0 {
-                            continue;
-                        }
                         let start_bytes = (base + range.start) as u64 * inst_stride;
                         pass.set_vertex_buffer(1, self.insts.slice(start_bytes..));
                         meshes[mesh_slot].draw(pass, 0..count);
@@ -677,8 +701,7 @@ impl HighlightPass {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(&self.all_1x);
-                draw_meshes(&mut pass);
+                draw_meshes(&mut pass, &self.all_1x, &self.all_1x_back);
             } else {
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -694,8 +717,7 @@ impl HighlightPass {
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
-                    pass.set_pipeline(&self.all);
-                    draw_meshes(&mut pass);
+                    draw_meshes(&mut pass, &self.all, &self.all_back);
                 }
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -715,8 +737,7 @@ impl HighlightPass {
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
-                    pass.set_pipeline(&self.visible);
-                    draw_meshes(&mut pass);
+                    draw_meshes(&mut pass, &self.visible, &self.visible_back);
                 }
             }
             if h.outline_px > 0.0 && h.outline[3] > 0.0 {
