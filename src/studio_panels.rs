@@ -180,10 +180,6 @@ fn class_row(ui: &mut egui::Ui, class: &str) -> egui::Response {
     icon_text_row(ui, class, class)
 }
 
-fn custom_type_row(ui: &mut egui::Ui, label: &str, backing: &str) -> egui::Response {
-    icon_text_row(ui, label, backing)
-}
-
 fn icon_text_row(ui: &mut egui::Ui, label: &str, icon_class: &str) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(230.0, 22.0), Sense::click());
     if resp.hovered() {
@@ -397,14 +393,10 @@ impl Editor {
     /// The Insert Object popup: a search field, then the classes that can
     /// be made, by Studio's category; Enter or a click inserts into the parent.
     pub fn insert_popup_ui(&mut self, ctx: &egui::Context) {
-        enum Choice {
-            Class(String),
-            Custom(String),
-        }
         let Some(mut pop) = self.ui.insert_popup.take() else {
             return;
         };
-        let mut chosen: Option<Choice> = None;
+        let mut chosen: Option<String> = None;
         let mut close = false;
         let screen = ctx.content_rect();
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
@@ -466,23 +458,6 @@ impl Editor {
                         .copied()
                         .filter(|c| rustudio_core::doc::is_creatable(c) && c.to_lowercase().contains(&q))
                         .collect();
-                    let custom_defs = if rustudio_core::rustudio_settings::fragua_plugin() {
-                        crate::custom_types::list(&self.game.doc)
-                    } else {
-                        Vec::new()
-                    };
-                    let custom: Vec<(String, String, String)> = custom_defs
-                        .iter()
-                        .filter(|d| {
-                            q.is_empty()
-                                || d.name.to_lowercase().contains(&q)
-                                || d.id.to_lowercase().contains(&q)
-                        })
-                        .filter_map(|d| {
-                            crate::custom_types::backing_class(&custom_defs, &d.id)
-                                .map(|backing| (d.id.clone(), d.name.clone(), backing))
-                        })
-                        .collect();
                     if q.is_empty() {
                         classes.sort_by_key(|c| (category_of(c), c.to_string()));
                     } else {
@@ -491,9 +466,8 @@ impl Editor {
                     if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         chosen = recommended
                             .first()
-                            .map(|s| Choice::Class((*s).to_string()))
-                            .or_else(|| custom.first().map(|(id, _, _)| Choice::Custom(id.clone())))
-                            .or_else(|| classes.first().map(|s| Choice::Class((*s).to_string())));
+                            .or_else(|| classes.first())
+                            .map(|s| (*s).to_string());
                     }
                     egui::ScrollArea::vertical()
                         .id_salt("insert_object_scroll")
@@ -505,15 +479,7 @@ impl Editor {
                             ui.label(RichText::new("Recommended").color(theme::text_dim()));
                             for c in &recommended {
                                 if class_row(ui, c).clicked() {
-                                    chosen = Some(Choice::Class((*c).to_string()));
-                                }
-                            }
-                        }
-                        if !custom.is_empty() {
-                            ui.label(RichText::new("Custom Types").color(theme::text_dim()));
-                            for (id, name, backing) in &custom {
-                                if custom_type_row(ui, name, backing).clicked() {
-                                    chosen = Some(Choice::Custom(id.clone()));
+                                    chosen = Some((*c).to_string());
                                 }
                             }
                         }
@@ -531,7 +497,7 @@ impl Editor {
                                 }
                             }
                             if class_row(ui, c).clicked() {
-                                chosen = Some(Choice::Class((*c).to_string()));
+                                chosen = Some((*c).to_string());
                             }
                         }
                     });
@@ -543,15 +509,8 @@ impl Editor {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || outside {
             close = true;
         }
-        if let Some(c) = chosen {
-            match c {
-                Choice::Class(class) => self.insert_class(&class, pop.parent),
-                Choice::Custom(type_id) => {
-                    if let Err(e) = self.insert_custom_type(&type_id, pop.parent) {
-                        self.error(e);
-                    }
-                }
-            }
+        if let Some(class) = chosen {
+            self.insert_class(&class, pop.parent);
         } else if !close {
             self.ui.insert_popup = Some(pop);
         }
