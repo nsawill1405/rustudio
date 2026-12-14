@@ -76,6 +76,8 @@ pub enum Tab {
     AssetManager,
     /// File Sync (src/file_sync): the project attached to the place.
     FileSync,
+    /// ProBuilder-style whiteboxing tools (src/whitebox_ui.rs).
+    Whitebox,
     /// Roblox AI Assistant (Window > AI Assistant, Ctrl+J): src/assistant.
     Assistant,
     /// The Device Simulator's Controller Emulator (src/device_sim/controller.rs):
@@ -113,6 +115,7 @@ impl Tab {
             Tab::Toolbox => "Toolbox",
             Tab::AssetManager => "Asset Manager",
             Tab::FileSync => "File Sync",
+            Tab::Whitebox => "Whitebox",
             Tab::Assistant => "AI Assistant",
             Tab::ControllerEmulator => "Controller Emulator",
             Tab::Profiler => "MicroProfiler",
@@ -373,6 +376,8 @@ pub struct Editor {
     pub assistant: crate::assistant::Assistant,
     /// File Sync: a project folder attached to the open place (src/file_sync).
     pub file_sync: crate::file_sync::FileSync,
+    /// ProBuilder-style whitebox panel state.
+    pub whitebox: crate::whitebox_ui::WhiteboxPanel,
     /// The Terrain Editor's tools and settings.
     pub terrain_ed: crate::terrain_editor::TerrainEditor,
     /// The Toolbox panel's state (src/toolbox), kept while it is hidden.
@@ -893,6 +898,7 @@ impl RustudioApp {
             app_suspended_at: None,
             assistant: Default::default(),
             file_sync: Default::default(),
+            whitebox: Default::default(),
             terrain_ed: Default::default(),
             toolbox: Default::default(),
             asset_manager: Default::default(),
@@ -4599,6 +4605,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Toolbox => self.ed.toolbox_ui(ui),
             Tab::AssetManager => self.ed.asset_manager_ui(ui),
             Tab::FileSync => self.ed.file_sync_panel_ui(ui),
+            Tab::Whitebox => self.ed.whitebox_panel_ui(ui),
             Tab::Assistant => self.ed.assistant_ui(ui),
             Tab::ControllerEmulator => self.ed.controller_emulator_ui(ui),
             Tab::Profiler => {
@@ -6793,6 +6800,7 @@ impl RustudioApp {
             (Tab::Toolbox, "Toolbox"),
             (Tab::AssetManager, "Asset Manager"),
             (Tab::FileSync, "File Sync"),
+            (Tab::Whitebox, "Whitebox"),
             (Tab::Assistant, "AI Assistant"),
             (Tab::ControllerEmulator, "Controller Emulator"),
             (Tab::Profiler, "MicroProfiler"),

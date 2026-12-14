@@ -3,8 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
+use glam::Vec3;
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
+use rustudio_core::math::Xform;
 use rustudio_core::time::{Duration, Instant};
 use rustudio_engine::runtime::Side;
 use serde_json::{json, Value as J};
@@ -33,6 +35,68 @@ fn num(a: &J, k: &str) -> Option<f64> {
 
 fn flag(a: &J, k: &str, d: bool) -> bool {
     a.get(k).and_then(|v| v.as_bool()).unwrap_or(d)
+}
+
+fn vec3_value(v: Option<&J>, default: Vec3) -> R<Vec3> {
+    let Some(v) = v else { return Ok(default) };
+    let Some(items) = v.as_array() else {
+        return Err("expected [x, y, z]".into());
+    };
+    if items.len() != 3 {
+        return Err("expected exactly [x, y, z]".into());
+    }
+    let mut out = Vec3::ZERO;
+    for i in 0..3 {
+        out[i] = items[i].as_f64().ok_or("expected numeric [x, y, z]")? as f32;
+    }
+    if !out.is_finite() {
+        return Err("expected finite [x, y, z]".into());
+    }
+    Ok(out)
+}
+
+fn vec3_arg(a: &J, k: &str, default: Vec3) -> R<Vec3> {
+    vec3_value(a.get(k), default).map_err(|e| format!("{k}: {e}"))
+}
+
+fn usize_arg(a: &J, k: &str) -> R<usize> {
+    num(a, k)
+        .and_then(|n| (n >= 0.0 && n.fract() == 0.0).then_some(n as usize))
+        .ok_or_else(|| format!("missing or invalid {k} (a non-negative integer)"))
+}
+
+fn whitebox_shape(a: &J) -> R<crate::whitebox::Mesh> {
+    let size = vec3_arg(a, "size", Vec3::splat(4.0))?;
+    if size.cmplt(Vec3::splat(0.001)).any() {
+        return Err("size components must be at least 0.001".into());
+    }
+    match s(a, "shape").unwrap_or("box") {
+        "box" | "cube" => Ok(crate::whitebox::cube(size)),
+        "wedge" | "ramp" => Ok(crate::whitebox::wedge(size)),
+        "cylinder" => crate::whitebox::cylinder(
+            size,
+            num(a, "sides").unwrap_or(16.0).clamp(3.0, 128.0) as usize,
+        ),
+        "prism" | "polyshape" => {
+            let points = a
+                .get("points")
+                .and_then(|p| p.as_array())
+                .ok_or("prism needs points: [[x, z], …]")?;
+            let mut pts = Vec::new();
+            for p in points {
+                let xy = p.as_array().ok_or("points entries are [x, z]")?;
+                if xy.len() != 2 {
+                    return Err("points entries are [x, z]".into());
+                }
+                pts.push([
+                    xy[0].as_f64().ok_or("points entries are numeric [x, z]")? as f32,
+                    xy[1].as_f64().ok_or("points entries are numeric [x, z]")? as f32,
+                ]);
+            }
+            crate::whitebox::prism(&pts, num(a, "height").unwrap_or(size.y as f64) as f32)
+        }
+        other => Err(format!("unknown whitebox shape {other:?}")),
+    }
 }
 
 fn path_arg(a: &J, k: &str) -> R<PathBuf> {
@@ -98,6 +162,9 @@ impl Editor {
             "get_source" => self.mcp_get_source(a).map(Into::into),
             "get_bytecode" => self.mcp_get_bytecode(a).map(Into::into),
             "scan_z_fighting" => self.mcp_scan_z_fighting(a).map(Into::into),
+            "whitebox_create" => self.mcp_writable().and_then(|_| self.mcp_whitebox_create(a)).map(Into::into),
+            "whitebox_edit" => self.mcp_writable().and_then(|_| self.mcp_whitebox_edit(a)).map(Into::into),
+            "whitebox_info" => self.mcp_whitebox_info(a).map(Into::into),
             "list_custom_types" => Ok(self.mcp_list_custom_types().into()),
             "grep_scripts" => self.mcp_grep(a).map(Into::into),
             "read_output" => Ok(self.mcp_read_output(a).into()),
@@ -979,6 +1046,132 @@ impl Editor {
             "id": tree::id(r),
             "type": type_id,
             "backing_class": backing,
+        })))
+    }
+
+    fn mcp_whitebox_target(&self, a: &J) -> R<Ref> {
+        if let Some(p) = s(a, "path") {
+            return self.mcp_resolve(p);
+        }
+        self.game
+            .doc
+            .selection
+            .iter()
+            .copied()
+            .find(|&r| crate::whitebox::is_whitebox(&self.game.doc, r))
+            .ok_or_else(|| "path is required when no whitebox mesh is selected".into())
+    }
+
+    fn mcp_whitebox_create(&mut self, a: &J) -> R<ToolResult> {
+        let mesh = whitebox_shape(a)?;
+        let parent = match s(a, "parent") {
+            Some(p) => self.mcp_resolve(p)?,
+            None => self.game.doc.workspace().ok_or("no Workspace")?,
+        };
+        let size = vec3_arg(a, "size", Vec3::splat(4.0))?;
+        let pos = match a.get("position") {
+            Some(_) => vec3_arg(a, "position", Vec3::ZERO)?,
+            None => self.spawn_point(size),
+        };
+        let rot = vec3_arg(a, "rotation", Vec3::ZERO)?;
+        let color = vec3_arg(a, "color", Vec3::splat(0.64))?;
+        let frame = Xform::from_rotation_deg(pos, rot);
+        let b = crate::whitebox::builder(
+            &mesh,
+            frame,
+            s(a, "name").unwrap_or("Whitebox"),
+            color.into(),
+        )?;
+        let r = self.game.doc.insert(parent, b);
+        if self.game.doc.dom.get_by_ref(r).map(|i| i.parent()) != Some(parent) {
+            return Err("The whitebox mesh couldn't be made there".into());
+        }
+        self.mcp_flush_live_edits();
+        Ok(ToolResult::json(&json!({
+            "path": tree::path(&self.game.doc, r),
+            "id": tree::id(r),
+            "mesh": crate::whitebox::info(&mesh),
+        })))
+    }
+
+    fn mcp_whitebox_info(&mut self, a: &J) -> R<ToolResult> {
+        let r = self.mcp_whitebox_target(a)?;
+        let mesh = crate::whitebox::editing_mesh(&self.game.doc, r)?;
+        let mut out = json!({
+            "path": tree::path(&self.game.doc, r),
+            "id": tree::id(r),
+            "mesh": crate::whitebox::info(&mesh),
+            "space": "part-local, centred on the union geometry",
+        });
+        if flag(a, "include_mesh", false) {
+            out["vertices"] = json!(mesh.vertices);
+            out["faces"] = json!(mesh.faces);
+        }
+        Ok(ToolResult::json(&out))
+    }
+
+    fn mcp_whitebox_edit(&mut self, a: &J) -> R<ToolResult> {
+        let r = self.mcp_whitebox_target(a)?;
+        let mut mesh = crate::whitebox::editing_mesh(&self.game.doc, r)?;
+        let action = req(a, "action")?;
+        match action {
+            "extrude_face" => mesh.extrude_face(
+                usize_arg(a, "face")?,
+                num(a, "distance").ok_or("missing \"distance\"")? as f32,
+            )?,
+            "inset_face" => {
+                mesh.inset_face(
+                    usize_arg(a, "face")?,
+                    num(a, "factor").ok_or("missing \"factor\"")? as f32,
+                )?;
+            }
+            "move_vertices" => {
+                let vertices = a
+                    .get("vertices")
+                    .and_then(|v| v.as_array())
+                    .ok_or("missing \"vertices\" (integer array)")?
+                    .iter()
+                    .map(|v| {
+                        v.as_u64()
+                            .map(|n| n as usize)
+                            .ok_or("vertices entries are non-negative integers".to_string())
+                    })
+                    .collect::<R<Vec<_>>>()?;
+                mesh.move_vertices(&vertices, vec3_arg(a, "offset", Vec3::ZERO)?)?;
+            }
+            "delete_face" => mesh.delete_face(usize_arg(a, "face")?)?,
+            "flip_face" => mesh.flip_face(usize_arg(a, "face")?)?,
+            "weld_vertices" => {
+                mesh.weld_vertices(num(a, "tolerance").unwrap_or(0.001) as f32)?;
+            }
+            "boolean" => {
+                let cutter_def = a
+                    .get("cutter")
+                    .ok_or("boolean needs cutter: {shape, size, offset, rotation}")?;
+                let cutter = whitebox_shape(cutter_def)?;
+                let offset = vec3_arg(cutter_def, "offset", Vec3::ZERO)?;
+                let rotation = vec3_arg(cutter_def, "rotation", Vec3::ZERO)?;
+                let cutter = crate::whitebox::transformed(
+                    &cutter,
+                    Xform::from_rotation_deg(offset, rotation),
+                );
+                let op = match s(a, "operation").unwrap_or("subtract") {
+                    "union" => crate::whitebox::BooleanOp::Union,
+                    "subtract" => crate::whitebox::BooleanOp::Subtract,
+                    "intersect" => crate::whitebox::BooleanOp::Intersect,
+                    other => return Err(format!("unknown boolean operation {other:?}")),
+                };
+                mesh = crate::whitebox::boolean(&mesh, &cutter, op, [1.0; 3])?;
+            }
+            other => return Err(format!("unknown whitebox action {other:?}")),
+        }
+        crate::whitebox::apply_edit(&mut self.game.doc, r, &mesh, "Edit whitebox mesh (MCP)")?;
+        self.mcp_flush_live_edits();
+        Ok(ToolResult::json(&json!({
+            "path": tree::path(&self.game.doc, r),
+            "id": tree::id(r),
+            "action": action,
+            "mesh": crate::whitebox::info(&mesh),
         })))
     }
 
@@ -2778,4 +2971,56 @@ mod tests {
         assert_eq!(err_body["ok"], false);
         assert_eq!(err_body["error"]["line"], 2);
     }
+    #[test]
+    fn mcp_whitebox_create_edit_info_roundtrip() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let created = app
+            .ed
+            .mcp_whitebox_create(&json!({
+                "shape": "box",
+                "size": [4.0, 4.0, 4.0],
+                "position": [0.0, 2.0, 0.0],
+                "name": "AgentWhitebox",
+            }))
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(created.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["mesh"]["vertices"].as_u64(), Some(8));
+        assert_eq!(body["mesh"]["faces"].as_u64(), Some(6));
+        let path = body["path"].as_str().unwrap().to_string();
+
+        let edited = app
+            .ed
+            .mcp_whitebox_edit(&json!({
+                "path": path,
+                "action": "extrude_face",
+                "face": 4,
+                "distance": 2.0,
+            }))
+            .unwrap();
+        let edited_body: serde_json::Value =
+            serde_json::from_str(edited.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(edited_body["mesh"]["vertices"].as_u64(), Some(12));
+        assert_eq!(edited_body["mesh"]["faces"].as_u64(), Some(10));
+
+        let info = app
+            .ed
+            .mcp_whitebox_info(&json!({
+                "path": edited_body["path"].as_str().unwrap(),
+                "include_mesh": true,
+            }))
+            .unwrap();
+        let info_body: serde_json::Value =
+            serde_json::from_str(info.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(info_body["faces"].as_array().unwrap().len(), 10);
+    }
+
 }

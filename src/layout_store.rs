@@ -44,6 +44,7 @@ pub enum SavedTab {
     Toolbox,
     AssetManager,
     FileSync,
+    Whitebox,
     Assistant,
     Profiler,
     /// A dockable programmable addon panel keyed by `"{addon_id}:{panel_id}"`.
@@ -64,6 +65,7 @@ impl SavedTab {
             Tab::Toolbox => SavedTab::Toolbox,
             Tab::AssetManager => SavedTab::AssetManager,
             Tab::FileSync => SavedTab::FileSync,
+            Tab::Whitebox => SavedTab::Whitebox,
             Tab::Assistant => SavedTab::Assistant,
             Tab::Profiler => SavedTab::Profiler,
             Tab::Addon(id) => SavedTab::Addon((*id).to_string()),
@@ -89,6 +91,7 @@ impl SavedTab {
             SavedTab::Toolbox => Tab::Toolbox,
             SavedTab::AssetManager => Tab::AssetManager,
             SavedTab::FileSync => Tab::FileSync,
+            SavedTab::Whitebox => Tab::Whitebox,
             SavedTab::Assistant => Tab::Assistant,
             SavedTab::Profiler => Tab::Profiler,
             SavedTab::Addon(id) => Tab::Addon(crate::addons::intern_panel_id(id)),

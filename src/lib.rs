@@ -82,6 +82,8 @@ pub mod live_drafts;
 pub mod live_sync;
 pub mod mcp;
 pub mod zfight;
+pub mod whitebox;
+pub mod whitebox_ui;
 pub mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_sync;

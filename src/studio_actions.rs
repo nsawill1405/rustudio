@@ -174,6 +174,7 @@ impl Editor {
             "controller_emulator" => (true, Some(self.device_sim.controller)),
             a if a.starts_with("device:") || a.starts_with("device_form:") => (self.device_sim.shown || edit, None),
             a if a.starts_with("device_") => (self.device_sim.shown, None),
+            "whitebox" => (true, open("Whitebox")),
             "microprofiler" => (true, open("MicroProfiler")),
             a if a.starts_with("toolbox:") => (
                 self.native_tool_loaded(crate::plugin_host::builtin_suite::TOOLBOX_ID),
@@ -638,6 +639,7 @@ impl Editor {
             }
             "asset_manager" => self.ui.panel_requests.push((Tab::AssetManager, None)),
             "file_sync" => self.ui.panel_requests.push((Tab::FileSync, Some(true))),
+            "whitebox" => self.ui.panel_requests.push((Tab::Whitebox, Some(true))),
             "microprofiler" => self.ui.panel_requests.push((Tab::Profiler, None)),
             "controller_emulator" => self.run_action("device_controller"),
             // (the Device Simulator's bar and menus: --action too)
