@@ -4,9 +4,13 @@
 //! detach. Every call is checked by the MCP gate first (tool groups, live
 //! writes, the person's confirmation).
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
+use rbx_dom_weak::types::Variant;
 use serde_json::{json, Value as J};
+
+use crate::project::{FileKind, Origin};
 
 use super::plan::{self, Scope};
 use super::settings::Initial;
@@ -53,6 +57,89 @@ fn line_json(l: &plan::Line, rel: &dyn Fn(&std::path::Path) -> String, with_diff
     j
 }
 
+fn script_file(origin: &Origin) -> Option<&Path> {
+    match origin {
+        Origin::File { file, kind, .. } if matches!(kind, FileKind::Server | FileKind::Client | FileKind::Module) => Some(file),
+        Origin::Dir { init: Some((file, kind)), .. } if matches!(kind, FileKind::Server | FileKind::Client | FileKind::Module) => Some(file),
+        _ => None,
+    }
+}
+
+fn line_count(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        0
+    } else {
+        bytes.iter().filter(|b| **b == b'\n').count() + usize::from(bytes.last() != Some(&b'\n'))
+    }
+}
+
+fn source_verification(ed: &Editor, att: &super::Attached) -> J {
+    let mut checked = 0usize;
+    let mut mismatches = Vec::new();
+    for (r, origin) in &att.st.map {
+        let Some(file) = script_file(origin) else { continue };
+        let Some(Variant::String(source)) = ed.game.doc.prop(*r, "Source") else { continue };
+        let disk = att.st.disk.get(file).cloned().or_else(|| std::fs::read(file).ok());
+        let Some(disk) = disk else { continue };
+        checked += 1;
+        let disk_lines = line_count(&disk);
+        let source_lines = line_count(source.as_bytes());
+        if source.as_bytes() != disk.as_slice() {
+            mismatches.push(json!({
+                "instance": crate::mcp::tree::path(&ed.game.doc, *r),
+                "file": att.rel(file),
+                "source_bytes": source.len(),
+                "disk_bytes": disk.len(),
+                "source_lines": source_lines,
+                "disk_lines": disk_lines,
+            }));
+        }
+    }
+    json!({
+        "checked_scripts": checked,
+        "mismatches": mismatches.len(),
+        "mismatch_details": mismatches.into_iter().take(100).collect::<Vec<_>>(),
+    })
+}
+
+fn duplicate_folder_warnings(ed: &Editor, att: &super::Attached) -> Vec<J> {
+    let doc = &ed.game.doc;
+    let mut scoped = std::collections::HashSet::new();
+    for r in att.st.map.keys() {
+        if doc.dom.get_by_ref(*r).is_some() {
+            scoped.extend(doc.dom.ancestors_of(*r).map(|i| i.referent()));
+        }
+    }
+    let mut out = Vec::new();
+    for parent in doc.dom.descendants() {
+        if !scoped.contains(&parent.referent()) {
+            continue;
+        }
+        let mut names: HashMap<String, Vec<rbx_dom_weak::types::Ref>> = HashMap::new();
+        for child in parent.children() {
+            let Some(class) = doc.class_of(*child) else { continue };
+            if !rustudio_core::doc::is_a(&class, "Folder") {
+                continue;
+            }
+            let Some(inst) = doc.dom.get_by_ref(*child) else { continue };
+            names.entry(inst.name.to_string()).or_default().push(*child);
+        }
+        for (name, refs) in names {
+            if refs.len() > 1 {
+                out.push(json!({
+                    "parent": crate::mcp::tree::path(doc, parent.referent()),
+                    "name": name,
+                    "copies": refs.len(),
+                    "first": crate::mcp::tree::path(doc, refs[0]),
+                }));
+            }
+        }
+    }
+    out.sort_by(|a, b| a["first"].as_str().cmp(&b["first"].as_str()));
+    out.truncate(100);
+    out
+}
+
 impl Editor {
     pub(crate) fn file_sync_mcp_status(&self, a: &J) -> J {
         let fs = &self.file_sync;
@@ -88,6 +175,8 @@ impl Editor {
             })
         });
         let commits: Vec<J> = fs.commits.iter().map(|c| json!({ "script": c.path, "sent": c.sent, "conflict": c.conflict, "seconds": c.since.elapsed().as_secs_f32() })).collect();
+        let verification = source_verification(self, att);
+        let duplicate_folders = duplicate_folder_warnings(self, att);
         json!({
             "status": status,
             "summary": text,
@@ -102,6 +191,8 @@ impl Editor {
             "last_sync": att.last_sync.as_ref().map(|(_, s)| s.clone()),
             "waiting_for_play_to_stop": att.deferred.is_some(),
             "mappings": att.mappings.iter().map(|m| json!({ "place": m.place, "disk": m.disk, "in_place": m.has, "class": m.class, "files": m.files })).collect::<Vec<_>>(),
+            "source_verification": verification,
+            "duplicate_folder_warnings": duplicate_folders,
             "pending": pending,
             "live_script_commits": commits,
             "error": fs.error,
@@ -131,7 +222,7 @@ impl Editor {
     }
 
     pub(crate) fn file_sync_mcp_attach(&mut self, a: &J) -> Result<J, String> {
-        let p = a.get("project").and_then(|v| v.as_str()).ok_or("project: a *.project.json or a folder with one")?;
+        let p = a.get("project").and_then(|v| v.as_str()).ok_or("project: a *.project.json, a folder with one, or a plain Script Sync folder")?;
         let p = PathBuf::from(p);
         if !p.is_absolute() {
             return Err("\"project\" must be an absolute path".into());

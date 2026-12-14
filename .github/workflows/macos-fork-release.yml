@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build-release:
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -23,6 +23,8 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Build the universal app
+        env:
+          RUSTUDIO_UPDATE_FEED: https://api.github.com/repos/nsawill1405/rustudio/releases/latest
         run: tools/macos/bundle.sh --universal
       - name: Check the bundle
         run: |
@@ -50,6 +52,5 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" rustudio-macos-universal.zip SHA256SUMS \
               --title "rustudio $GITHUB_REF_NAME" \
-              --notes-file release-notes.md \
-              --prerelease
+              --notes-file release-notes.md
           fi

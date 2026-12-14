@@ -389,7 +389,7 @@ pub fn handle_message(msg: &J, info: &J, call: &mut dyn FnMut(&str, J) -> ToolRe
                 .unwrap_or_else(|| "client".into());
             let mut r = ok(json!({
                 "protocolVersion": version,
-                "capabilities": { "tools": { "listChanged": false } },
+                "capabilities": { "tools": { "listChanged": false }, "resources": { "listChanged": false } },
                 "serverInfo": { "name": "rustudio", "title": "Rustudio", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": instructions(info),
             }));
@@ -409,27 +409,54 @@ pub fn handle_message(msg: &J, info: &J, call: &mut dyn FnMut(&str, J) -> ToolRe
             let r = call(name, args);
             ok(json!({ "content": r.content, "isError": r.is_error }))
         }
-        "resources/list" => ok(json!({ "resources": [] })),
+        "resources/list" => ok(resource_list(info)),
+        "resources/read" => {
+            let Some(uri) = params.get("uri").and_then(|u| u.as_str()) else {
+                return err(-32602, "resources/read needs a uri".into());
+            };
+            match resource_read(info, uri) {
+                Ok(r) => ok(r),
+                Err(e) => err(-32602, e),
+            }
+        }
         "prompts/list" => ok(json!({ "prompts": [] })),
         _ => err(-32601, format!("Method not found: {method}")),
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn resource_list(info: &J) -> J {
+    crate::agent_context::resource_list(info)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn resource_list(_info: &J) -> J {
+    json!({ "resources": [] })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resource_read(info: &J, uri: &str) -> Result<J, String> {
+    crate::agent_context::resource_read(info, uri)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn resource_read(_info: &J, uri: &str) -> Result<J, String> {
+    Err(format!("unknown resource {uri}"))
+}
+
 fn instructions(info: &J) -> String {
     let place = info.get("title").and_then(|t| t.as_str()).unwrap_or("?");
     #[cfg(target_arch = "wasm32")]
-    {
-        return format!(
-            "This is an open Rustudio Web browser tab (\"{place}\"): Roblox Studio running in the browser. Tools act on it live: \
-             the Explorer tree, properties, scripts, Play / Run and Luau in Play DataModels, Output, 3D viewport screenshots, \
-             MicroProfiler captures, and a live Team Create session when one is open. Paths are GetFullName paths (\"Workspace.Map.Door\"). \
-             Use bee_inspect and bee_open for rig animation. Batch poses with bee_edit, measure motion with bee_sample, then bee_seek and screenshot for visual review. Use bee_clip for clip undo, redo and save. Use undo for place edits. On a live Team Create place, writes reach every collaborator; script edits sync \
-             automatically in Live Scripting mode or become drafts to commit (team_create_commit_drafts) when Collaborative \
-             Editing is enabled, then team_create_wait. Tool groups the person turned off fail with a message saying so."
-        );
-    }
+    let mut out = format!(
+        "This is an open Rustudio Web browser tab (\"{place}\"): Roblox Studio running in the browser. Tools act on it live: \
+         the Explorer tree, properties, scripts, Play / Run and Luau in Play DataModels, Output, 3D viewport screenshots, \
+         MicroProfiler captures, and a live Team Create session when one is open. Paths are GetFullName paths (\"Workspace.Map.Door\"). \
+         Use bee_inspect and bee_open for rig animation. Batch poses with bee_edit, measure motion with bee_sample, then bee_seek and screenshot for visual review. Use bee_clip for clip undo, redo and save. Use undo for place edits. On a live Team Create place, writes reach every collaborator; script edits sync \
+         automatically in Live Scripting mode or become drafts to commit (team_create_commit_drafts) when Collaborative \
+         Editing is enabled, then team_create_wait. Tool groups the person turned off fail with a message saying so."
+    );
     #[cfg(not(target_arch = "wasm32"))]
-    format!(
+    let mut out = format!(
         "This is one open Rustudio window (pid {}, \"{place}\"): a native Roblox Studio. Tools act on it live: \
          the Explorer tree, properties, scripts and Luau in the edit DataModel, Play / Run and their DataModels, Output, \
          screenshots, and a live Team Create session when one is open. Paths are GetFullName paths (\"Workspace.Map.Door\"). \
@@ -438,7 +465,10 @@ fn instructions(info: &J) -> String {
          Editing is enabled, then team_create_wait. Tool groups the person turned off fail with a \
          message saying so. session_info lists the other rustudio windows.",
         info.get("pid").and_then(|p| p.as_u64()).unwrap_or(0)
-    )
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    out.push_str(&crate::agent_context::instructions_block(info));
+    out
 }
 
 #[cfg(test)]

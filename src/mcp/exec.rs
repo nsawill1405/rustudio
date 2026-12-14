@@ -67,10 +67,35 @@ impl Editor {
             "bee_inspect" | "bee_open" | "bee_edit" | "bee_sample" | "bee_seek" | "bee_clip" =>
                 self.mcp_writable().and_then(|_| self.mcp_bee(tool, a)).map(|j| ToolResult::text(j.to_string()).into()),
             "session_info" => Ok(self.mcp_session_info().into()),
+            #[cfg(not(target_arch = "wasm32"))]
+            "agent_notes" => Ok(self.mcp_agent_notes().into()),
+            #[cfg(not(target_arch = "wasm32"))]
+            "agent_memory_search" => req(a, "query").map(|q| ToolResult::json(&crate::agent_context::search_memory(q, num(a, "limit").unwrap_or(10.0) as usize)).into()),
+            #[cfg(not(target_arch = "wasm32"))]
+            "agent_memory_read" => req(a, "path").and_then(|p| crate::agent_context::read_memory(p)).map(|j| ToolResult::json(&j).into()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            "ael_status" => Ok(ToolResult::json(&crate::ael::status_json(self)).into()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            "ael_map" => crate::ael::map_json(self).map(|j| ToolResult::json(&j).into()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            "ael_contract" => {
+                let paths = a.get("paths").and_then(|v| v.as_array()).map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect::<Vec<_>>()).unwrap_or_default();
+                crate::ael::contract_json(self, paths).map(|j| ToolResult::json(&j).into())
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            "ael_context" => {
+                let queries = a.get("queries").and_then(|v| v.as_array()).map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect::<Vec<_>>()).unwrap_or_default();
+                crate::ael::context_json(self, queries, flag(a, "snippets", true)).map(|j| ToolResult::json(&j).into())
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            "ael_scan" => crate::ael::scan_json(self).map(|j| ToolResult::json(&j).into()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            "ael_check" => crate::ael::check_json(self, flag(a, "strict", false), flag(a, "depth", false), flag(a, "only_new", false)).map(|j| ToolResult::json(&j).into()),
             "get_tree" => self.mcp_get_tree(a).map(Into::into),
             "get_properties" => self.mcp_get_properties(a).map(Into::into),
             "get_source" => self.mcp_get_source(a).map(Into::into),
             "get_bytecode" => self.mcp_get_bytecode(a).map(Into::into),
+            "scan_z_fighting" => self.mcp_scan_z_fighting(a).map(Into::into),
             "grep_scripts" => self.mcp_grep(a).map(Into::into),
             "read_output" => Ok(self.mcp_read_output(a).into()),
             "screenshot" => Ok(Step::Wait(
@@ -165,6 +190,17 @@ impl Editor {
     }
 
     // ---------------------------------------------------------------- read
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_agent_notes(&self) -> ToolResult {
+        let mut out = crate::agent_context::session_json(self);
+        let files: Vec<J> = crate::agent_context::memory_files()
+            .into_iter()
+            .map(|f| json!({ "path": f.rel, "title": f.title, "bytes": f.size }))
+            .collect();
+        out["memory_files"] = json!(files);
+        ToolResult::json(&out)
+    }
 
     fn mcp_session_info(&self) -> ToolResult {
         let doc = &self.game.doc;
@@ -529,6 +565,13 @@ impl Editor {
             "truncated": truncated,
             "output": output,
         })))
+    }
+
+    fn mcp_scan_z_fighting(&self, a: &J) -> R<ToolResult> {
+        let root_path = s(a, "path").unwrap_or("Workspace");
+        let root = self.mcp_resolve(root_path)?;
+        let limit = num(a, "limit").unwrap_or(100.0).clamp(0.0, 1000.0) as usize;
+        Ok(ToolResult::json(&crate::zfight::scan_json(&self.game.doc, root, root_path, limit)))
     }
 
     fn mcp_grep(&self, a: &J) -> R<ToolResult> {
