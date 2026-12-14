@@ -48,7 +48,12 @@ sections were dead).
   (older builds used `service rustudio key roblox-account user <id>`, moved
   over the same way), one per account that signed in; switching copies one
   into the active slot after Roblox accepts it. `account.toml` keeps only
-  id, name, display name.
+  id, name, display name. `RUSTUDIO_ACCOUNT_ID=<id>` or
+  `RUSTUDIO_ACCOUNT=<id|username|display name>` selects a saved account for
+  that run without replacing the keyring's active account, so separate
+  automation windows can use different accounts concurrently. MCP can report
+  and switch saved accounts with `account_status` and `switch_account`; it
+  never accepts or returns a token.
 - Never: the project folder, `account.toml`, any log, any screenshot, any
   `checks/` artifact, any error message. In code the value is a `Cookie`
   whose Debug / Display print `<redacted>`; it only goes into the `Cookie`

@@ -300,7 +300,7 @@ fn account_user(user_id: u64) -> String {
     format!("{ACCOUNT_KEY}-{user_id}")
 }
 
-fn account_cookie_with_source(user_id: u64) -> Option<(Cookie, CookieSource)> {
+pub(crate) fn account_cookie_with_source(user_id: u64) -> Option<(Cookie, CookieSource)> {
     let id = user_id.to_string();
     secret_lookup_with_source(
         &account_user(user_id),
@@ -399,13 +399,16 @@ fn read_cookie_file(path: &Path) -> Result<Option<Cookie>> {
 /// with the same file lost to whatever the keyring held (the file was seen),
 /// and silently signed in as the keyring's account instead.
 pub fn load_cookie(allow_file: bool) -> Result<Option<(Cookie, CookieSource)>> {
-    if let Some(uid) = std::env::var("RUSTUDIO_ACCOUNT_ID")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-    {
-        if let Some(found) = account_cookie_with_source(uid) {
-            return Ok(Some(found));
-        }
+    if let Ok(raw) = std::env::var("RUSTUDIO_ACCOUNT_ID") {
+        let uid = raw
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| Error("RUSTUDIO_ACCOUNT_ID must be a positive numeric Roblox user id".into()))?;
+        return account_cookie_with_source(uid)
+            .map(Some)
+            .ok_or_else(|| Error(format!("RUSTUDIO_ACCOUNT_ID {uid} is not a saved Roblox account")));
     }
     load_cookie_from(allow_file, &cookie_file(), std::env::var_os("RUSTUDIO_COOKIE_FILE").is_some())
 }
