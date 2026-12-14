@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use rbx_dom_weak::types::Variant;
+use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder, WeakDom};
 
 use super::*;
@@ -1984,6 +1984,56 @@ fn bundled_vide_tag_editor_mounts_reacts_and_unmounts_cleanly() {
         Some(0),
         "closing TagEditor widget must unmount all GUI instances cleanly"
     );
+}
+
+#[test]
+fn bundled_fragua_runs_and_seeds_custom_types() {
+    temp_data();
+    let suite_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins");
+    let mut doc = Document::new_place();
+    let mut host = PluginHost::default();
+    let res = host.load_bundled_dir(&suite_dir);
+    for r in &res {
+        assert!(r.is_ok(), "bundled plugin failed to load: {r:?}");
+    }
+    frames(&mut host, &mut doc, 10);
+
+    let loaded = host.loaded();
+    let fragua = loaded
+        .iter()
+        .find(|p| p.name == "rustudio_Fragua")
+        .expect("rustudio_Fragua should load");
+    assert!(fragua.running, "Fragua should be running");
+    assert!(fragua.errors.is_empty(), "Fragua startup errors: {:?}", fragua.errors);
+
+    let child_named = |parent: Ref, name: &str| {
+        doc.dom
+            .get_by_ref(parent)
+            .and_then(|p| {
+                p.children().iter().copied().find(|c| {
+                    doc.dom.get_by_ref(*c).is_some_and(|i| i.name == name)
+                })
+            })
+    };
+    let root = doc.dom.root_ref();
+    let server_storage = child_named(root, "ServerStorage").expect("ServerStorage");
+    let fragua_root = child_named(server_storage, "Fragua").expect("Fragua registry folder");
+    assert_eq!(doc.class_of(fragua_root).as_deref(), Some("Folder"));
+    let types = child_named(fragua_root, "Types").expect("Fragua Types folder");
+    let zombie = child_named(types, "Zombie").expect("seeded Zombie type");
+    assert_eq!(doc.class_of(zombie).as_deref(), Some("ModuleScript"));
+    let defs = crate::custom_types::list(&doc);
+    let zombie_def = defs.iter().find(|d| d.id == "Zombie").expect("native custom-type parser should read seeded Zombie");
+    assert_eq!(zombie_def.name, "Zombie");
+    assert_eq!(crate::custom_types::backing_class(&defs, "Zombie").as_deref(), Some("Humanoid"));
+
+    let items = host.ui_items();
+    for id in ["FraguaExplorer", "FraguaProperties"] {
+        assert!(
+            items.iter().any(|u| matches!(&u.kind, super::UiKind::DockWidget { id: i, .. } if i == id)),
+            "missing {id} dock widget"
+        );
+    }
 }
 
 #[test]

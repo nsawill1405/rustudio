@@ -92,6 +92,37 @@ impl QuickView {
     }
 }
 
+/// Resolves an explicit startup account selection (`RUSTUDIO_ACCOUNT`) to a
+/// saved Roblox user id. Numeric ids are accepted directly; names match the
+/// username or display name case-insensitively, with an optional `@`.
+fn account_request(request: Option<&str>, cfg: &AccountConfig) -> std::result::Result<Option<u64>, String> {
+    let Some(raw) = request.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if let Ok(id) = raw.parse::<u64>() {
+        return Ok(Some(id));
+    }
+    let name = raw.strip_prefix('@').unwrap_or(raw).to_ascii_lowercase();
+    if let Some(a) = cfg.accounts.iter().find(|a| {
+        a.name.eq_ignore_ascii_case(&name) || (!a.display_name.is_empty() && a.display_name.eq_ignore_ascii_case(&name))
+    }) {
+        return Ok(Some(a.id));
+    }
+    Err(format!(
+        "RUSTUDIO_ACCOUNT {raw:?} doesn't match a saved Roblox account; sign it in once, or use its numeric user id"
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn env_account_request(cfg: &AccountConfig) -> std::result::Result<Option<u64>, String> {
+    account_request(std::env::var("RUSTUDIO_ACCOUNT").ok().as_deref(), cfg)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn env_account_request(_cfg: &AccountConfig) -> std::result::Result<Option<u64>, String> {
+    Ok(None)
+}
+
 impl Account {
     pub fn new() -> Self {
         let (tx, rx) = channel();
@@ -536,14 +567,30 @@ impl Account {
         self.state = SessionState::Checking(None);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let tx = self.tx.clone();
-            self.connect("Checking the Roblox session", false, move |cfg| {
-                let cached = Client::cached_profile().map(|c| c.profile.display());
-                let _ = tx.send(Msg::CachedName(cached));
-                // Tokens an older (OAuth) rustudio left in the keyring go.
-                PublishKeyStore::forget_oauth_tokens();
-                Client::open(cfg)
-            });
+            match env_account_request(self.config()) {
+                Ok(None) => {
+                    let tx = self.tx.clone();
+                    self.connect("Checking the Roblox session", false, move |cfg| {
+                        let cached = Client::cached_profile().map(|c| c.profile.display());
+                        let _ = tx.send(Msg::CachedName(cached));
+                        // Tokens an older (OAuth) rustudio left in the keyring go.
+                        PublishKeyStore::forget_oauth_tokens();
+                        Client::open(cfg)
+                    });
+                }
+                Ok(Some(id)) => {
+                    let tx = self.tx.clone();
+                    self.connect("Switching to the requested Roblox account", false, move |cfg| {
+                        let cached = Client::cached_profile().map(|c| c.profile.display());
+                        let _ = tx.send(Msg::CachedName(cached));
+                        PublishKeyStore::forget_oauth_tokens();
+                        Client::open_saved_account(cfg, id)
+                    });
+                }
+                Err(e) => {
+                    self.state = SessionState::SignedOut(format!("signed out ({e})"));
+                }
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1017,5 +1064,22 @@ mod tests {
         a.force_refresh_avatar();
         assert!(a.avatar_fetched_at.is_none());
         assert!(a.avatar_loading());
+    }
+
+    #[test]
+    fn startup_account_request_matches_id_username_and_display_name() {
+        let cfg = AccountConfig {
+            accounts: vec![
+                SavedAccount { id: 42, name: "builder".into(), display_name: "Build Bot".into() },
+                SavedAccount { id: 7, name: "tester".into(), display_name: String::new() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(account_request(None, &cfg), Ok(None));
+        assert_eq!(account_request(Some("42"), &cfg), Ok(Some(42)));
+        assert_eq!(account_request(Some("@builder"), &cfg), Ok(Some(42)));
+        assert_eq!(account_request(Some("build bot"), &cfg), Ok(Some(42)));
+        assert_eq!(account_request(Some("TESTER"), &cfg), Ok(Some(7)));
+        assert!(account_request(Some("missing"), &cfg).is_err());
     }
 }

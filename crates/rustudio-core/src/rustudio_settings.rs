@@ -534,6 +534,14 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::Bool,
     },
     Opt {
+        key: "fragua_plugin",
+        cat: "Plugins",
+        label: "Fragua custom types",
+        desc: "Loads the bundled Fragua custom-type plugin and shows custom types in Insert Object. On by default. Applies when opening a place or restarting.",
+        env: "RUSTUDIO_FRAGUA_PLUGIN",
+        kind: OptKind::Bool,
+    },
+    Opt {
         key: "builtin_toolbox",
         cat: "Plugins",
         label: "Toolbox",
@@ -1110,6 +1118,12 @@ pub fn builtin_plugins() -> bool {
     resolve_builtin_plugins(env("RUSTUDIO_BUILTIN_PLUGINS").as_deref(), saved("builtin_plugins").as_ref())
 }
 
+/// Bundled Fragua custom-type integration: `RUSTUDIO_FRAGUA_PLUGIN`, then
+/// saved, then on by default.
+pub fn fragua_plugin() -> bool {
+    resolve_bool_on_default(env("RUSTUDIO_FRAGUA_PLUGIN").as_deref(), saved("fragua_plugin").as_ref())
+}
+
 /// Implementation choice for a duplicated tool: env var (`rustudio`|`roblox`,
 /// also `native`/`0`/`false` and `plugin`/`1`/`true`), then saved, then
 /// `ToolImpl::Rustudio`.
@@ -1277,7 +1291,7 @@ pub fn overridden_by(o: &Opt) -> Option<&'static str> {
 
 /// Options read once at startup (or when a place opens): changing one shows
 /// "Restart" beside its label until the app restarts.
-const RESTART_KEYS: &[&str] = &["present", "builtin_plugins"];
+const RESTART_KEYS: &[&str] = &["present", "builtin_plugins", "fragua_plugin"];
 
 static FIRST_SHOWN: std::sync::Mutex<Option<std::collections::HashMap<&'static str, String>>> =
     std::sync::Mutex::new(None);
@@ -1396,6 +1410,7 @@ pub fn shown(o: &Opt) -> Shown {
         "live_data" => Shown::Bool(live_data_now()),
         "core_scripts" => Shown::Bool(core_scripts()),
         "builtin_plugins" => Shown::Bool(builtin_plugins()),
+        "fragua_plugin" => Shown::Bool(fragua_plugin()),
         "builtin_toolbox" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::Toolbox) == ToolImpl::Roblox)),
         "builtin_terrain_editor" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::TerrainEditor) == ToolImpl::Roblox)),
         "builtin_draggers" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::Draggers) == ToolImpl::Roblox)),
@@ -2403,6 +2418,15 @@ mod tests {
         set_choice("present", if start { "fifo" } else { "mailbox" }, "mailbox");
         assert!(!restart_pending(o));
         assert!(!restart_pending(opt("core_scripts")));
+    }
+
+    #[test]
+    fn fragua_plugin_defaults_on_and_resolves_saved_and_env() {
+        assert!(resolve_bool_on_default(None, None));
+        assert!(!resolve_bool_on_default(None, Some(&json!(false))));
+        assert!(resolve_bool_on_default(None, Some(&json!(true))));
+        assert!(!resolve_bool_on_default(Some("0"), Some(&json!(true))));
+        assert!(resolve_bool_on_default(Some("1"), Some(&json!(false))));
     }
 
     #[test]

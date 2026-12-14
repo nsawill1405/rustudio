@@ -43,6 +43,11 @@ pub const CONTAINERS: &[(&str, bool)] = &[
     ("Chat", false),
 ];
 
+/// Whether a container path exists in the document.
+pub fn container_exists(doc: &Document, path: &str) -> bool {
+    find_path(doc, path).is_some()
+}
+
 #[derive(Clone, Debug)]
 pub struct ExportOptions {
     pub name: String,

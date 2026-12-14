@@ -67,6 +67,8 @@ impl Editor {
             "bee_inspect" | "bee_open" | "bee_edit" | "bee_sample" | "bee_seek" | "bee_clip" =>
                 self.mcp_writable().and_then(|_| self.mcp_bee(tool, a)).map(|j| ToolResult::text(j.to_string()).into()),
             "session_info" => Ok(self.mcp_session_info().into()),
+            "account_status" => Ok(self.mcp_account_status().into()),
+            "switch_account" => self.mcp_switch_account(a),
             #[cfg(not(target_arch = "wasm32"))]
             "agent_notes" => Ok(self.mcp_agent_notes().into()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -96,6 +98,7 @@ impl Editor {
             "get_source" => self.mcp_get_source(a).map(Into::into),
             "get_bytecode" => self.mcp_get_bytecode(a).map(Into::into),
             "scan_z_fighting" => self.mcp_scan_z_fighting(a).map(Into::into),
+            "list_custom_types" => Ok(self.mcp_list_custom_types().into()),
             "grep_scripts" => self.mcp_grep(a).map(Into::into),
             "read_output" => Ok(self.mcp_read_output(a).into()),
             "screenshot" => Ok(Step::Wait(
@@ -123,6 +126,7 @@ impl Editor {
             "set_properties" => self.mcp_writable().and_then(|_| self.mcp_set_properties(a)).map(Into::into),
             "set_source" => self.mcp_writable().and_then(|_| self.mcp_set_source(a)).map(Into::into),
             "create_instance" => self.mcp_writable().and_then(|_| self.mcp_create(a)).map(Into::into),
+            "insert_custom_type" => self.mcp_writable().and_then(|_| self.mcp_insert_custom_type(a)).map(Into::into),
             "clone_instance" => self.mcp_writable().and_then(|_| self.mcp_clone(a)).map(Into::into),
             "delete_instances" => self.mcp_writable().and_then(|_| self.mcp_delete(a)).map(Into::into),
             "move_instance" => self.mcp_writable().and_then(|_| self.mcp_move(a)).map(Into::into),
@@ -130,6 +134,8 @@ impl Editor {
             "insert_model" => self.mcp_writable().and_then(|_| self.mcp_insert_model(a)).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
             "apply_project" => self.mcp_apply_project(a).map(Into::into),
+            #[cfg(not(target_arch = "wasm32"))]
+            "project_bootstrap" => self.mcp_writable().and_then(|_| self.mcp_project_bootstrap(a)).map(|j| ToolResult::json(&j).into()),
             "undo" | "redo" => self.mcp_writable().and_then(|_| self.mcp_undo(tool == "undo")).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
             "load_plugin" | "reload_plugin" | "unload_plugin" => self.mcp_plugin(tool, a).map(Into::into),
@@ -141,10 +147,21 @@ impl Editor {
             "set_camera" => self.mcp_set_camera(a).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
             "open_place" => self.mcp_open_place(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "list_experiences" => self.mcp_list_experiences(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "list_experience_places" => self.mcp_list_experience_places(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "create_experience" => self.mcp_create_experience(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "create_place" => self.mcp_create_place(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "import_experience" => self.mcp_import_experience(a),
             "open_roblox_place" => self.mcp_open_roblox(a),
             "join_team_create" => self.mcp_join(a),
             #[cfg(not(target_arch = "wasm32"))]
             "save_place" => self.mcp_save_place(a).map(Into::into),
+            "save_roblox_place" => self.mcp_save_roblox_place(a),
             #[cfg(not(target_arch = "wasm32"))]
             "upload_asset" => self.mcp_upload_asset(a),
             #[cfg(not(target_arch = "wasm32"))]
@@ -156,6 +173,8 @@ impl Editor {
             "file_sync_status" => Ok(ToolResult::json(&self.file_sync_mcp_status(a)).into()),
             #[cfg(not(target_arch = "wasm32"))]
             "file_sync_diff" => self.file_sync_mcp_diff(a).map(|j| ToolResult::json(&j).into()),
+            #[cfg(not(target_arch = "wasm32"))]
+            "file_sync_configure" => self.file_sync_mcp_configure(a).map(|j| ToolResult::json(&j).into()),
             #[cfg(not(target_arch = "wasm32"))]
             "file_sync_attach" => self.mcp_writable().and_then(|_| self.file_sync_mcp_attach(a)).map(|j| ToolResult::json(&j).into()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -202,6 +221,72 @@ impl Editor {
         ToolResult::json(&out)
     }
 
+    fn account_json(&mut self) -> J {
+        let a = &mut self.game.account;
+        let active = a.active_id();
+        let accounts = a.accounts();
+        let state = match &a.state {
+            crate::account::SessionState::SignedIn(_) => "signed_in",
+            crate::account::SessionState::Checking(_) => "checking",
+            crate::account::SessionState::SignedOut(_) => "signed_out",
+        };
+        let active_profile = active.and_then(|id| accounts.iter().find(|x| x.id == id));
+        json!({
+            "state": state,
+            "signed_in": a.signed_in(),
+            "checking": a.checking(),
+            "active_account": active.map(|id| {
+                let p = active_profile.filter(|p| p.id == id);
+                json!({
+                    "id": id,
+                    "name": p.map(|x| x.name.clone()),
+                    "display_name": p.map(|x| x.display_name.clone()),
+                })
+            }),
+            "saved_accounts": accounts.iter().map(|x| json!({
+                "id": x.id,
+                "name": x.name.clone(),
+                "display_name": x.display_name.clone(),
+                "active": Some(x.id) == active,
+            })).collect::<Vec<_>>(),
+            "active_token_source": a.source.as_ref().map(|source| match source {
+                rustudio_account::CookieSource::Keyring => "system keyring",
+                rustudio_account::CookieSource::LocalFile => "mode-600 local file",
+                rustudio_account::CookieSource::File { imported: true } => "import file copied into secure storage",
+                rustudio_account::CookieSource::File { imported: false } => "import file",
+            }),
+            "token_storage": if cfg!(target_arch = "wasm32") { "browser storage" } else { "system keyring, with mode-600 file fallback/import" },
+        })
+    }
+
+    fn mcp_account_status(&mut self) -> ToolResult {
+        ToolResult::json(&self.account_json())
+    }
+
+    fn mcp_switch_account(&mut self, a: &J) -> R<Step> {
+        let query = req(a, "account")?.trim().trim_start_matches('@');
+        if query.is_empty() {
+            return Err("account: a saved username, display name or numeric user id".into());
+        }
+        let id = match query.parse::<u64>() {
+            Ok(id) => id,
+            Err(_) => {
+                let lower = query.to_ascii_lowercase();
+                self.game.account
+                    .accounts()
+                    .iter()
+                    .find(|x| x.name.eq_ignore_ascii_case(&lower) || (!x.display_name.is_empty() && x.display_name.eq_ignore_ascii_case(&lower)))
+                    .map(|x| x.id)
+                    .ok_or_else(|| format!("{query:?} isn't a saved Roblox account; add it in the account menu first"))?
+            }
+        };
+        if self.game.account.active_id() == Some(id) && self.game.account.signed_in() {
+            return Ok(Step::Done(self.mcp_account_status()));
+        }
+        self.game.account.switch_to(id);
+        Ok(Step::Wait(Op::Account { id }, Duration::from_secs(60)))
+    }
+
     fn mcp_session_info(&self) -> ToolResult {
         let doc = &self.game.doc;
         #[cfg(not(target_arch = "wasm32"))]
@@ -242,6 +327,12 @@ impl Editor {
                 }
             }),
             "team_create": live,
+            "roblox_account": self.game.account.active_id().map(|id| json!({
+                "id": id,
+                "name": self.game.account.profile().map(|p| p.name.clone()),
+                "display_name": self.game.account.profile().map(|p| p.display_name.clone()),
+                "signed_in": self.game.account.signed_in(),
+            })),
             "project": project,
             "mode": self.mcp_mode(),
             "datamodel": self.mcp_datamodel(),
@@ -842,6 +933,55 @@ impl Editor {
         Ok(ToolResult::json(&json!({ "path": tree::path(&self.game.doc, r), "id": tree::id(r) })))
     }
 
+    fn mcp_list_custom_types(&self) -> ToolResult {
+        let defs = crate::custom_types::list(&self.game.doc);
+        let out: Vec<J> = defs
+            .iter()
+            .map(|d| {
+                json!({
+                    "id": d.id.clone(),
+                    "name": d.name.clone(),
+                    "description": d.description.clone(),
+                    "extends": d.extends.clone(),
+                    "backing_class": crate::custom_types::backing_class(&defs, &d.id),
+                    "icon": d.icon.clone(),
+                    "properties": d.properties.iter().map(|p| json!({
+                        "name": p.name.clone(),
+                        "value_type": p.value_type.clone(),
+                        "default": p.default.clone(),
+                        "category": p.category.clone(),
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        ToolResult::json(&json!({ "types": out }))
+    }
+
+    fn mcp_insert_custom_type(&mut self, a: &J) -> R<ToolResult> {
+        let want = req(a, "type")?;
+        let defs = crate::custom_types::list(&self.game.doc);
+        let def = defs
+            .iter()
+            .find(|d| d.id == want || d.name.eq_ignore_ascii_case(want))
+            .ok_or_else(|| format!("{want:?} isn't a registered custom type"))?;
+        let type_id = def.id.clone();
+        let backing = crate::custom_types::backing_class(&defs, &type_id).ok_or_else(|| format!("Custom type {type_id} has no backing class"))?;
+        let parent = match s(a, "parent") {
+            Some(p) => self.mcp_resolve(p)?,
+            None => self.game.doc.workspace().ok_or("no Workspace")?,
+        };
+        let r = self.insert_custom_type(&type_id, parent)?;
+        if self.game.doc.dom.get_by_ref(r).map(|i| i.parent()) != Some(parent) {
+            return Err("The custom instance couldn't be made there".into());
+        }
+        Ok(ToolResult::json(&json!({
+            "path": tree::path(&self.game.doc, r),
+            "id": tree::id(r),
+            "type": type_id,
+            "backing_class": backing,
+        })))
+    }
+
     fn mcp_clone(&mut self, a: &J) -> R<ToolResult> {
         let r = self.mcp_resolve(req(a, "path")?)?;
         let parent = match s(a, "parent") {
@@ -1117,6 +1257,137 @@ impl Editor {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_cloud_client(&mut self) -> R<rustudio_account::Client> {
+        let shared = self
+            .game
+            .account
+            .shared_client()
+            .ok_or("Not signed in to a Roblox account (switch_account or the account menu).")?;
+        crate::account::client_snapshot(&shared).map_err(|e| e.to_string())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cloud_experience_json(e: &rustudio_account::cloud::Experience) -> J {
+        json!({
+            "universe_id": e.id,
+            "name": e.name,
+            "root_place_id": e.root_place_id,
+            "creator_type": e.creator_type.as_str(),
+            "creator_id": e.creator_id,
+            "creator_name": e.creator_name,
+            "team_create": e.team_create,
+            "updated": e.updated,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_list_experiences(&mut self, a: &J) -> R<Step> {
+        let client = self.mcp_cloud_client()?;
+        let shared = s(a, "source").unwrap_or("mine") == "shared";
+        if s(a, "source").is_some_and(|x| !matches!(x, "mine" | "shared")) {
+            return Err("source: mine or shared".into());
+        }
+        let group_id = match a.get("group_id") {
+            None | Some(J::Null) => None,
+            Some(v) => Some(v.as_u64().filter(|id| *id > 0).ok_or("group_id must be a positive integer")?),
+        };
+        let limit = num(a, "limit").unwrap_or(50.0).clamp(1.0, 200.0) as usize;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("rustudio-mcp-cloud-list".into()).spawn(move || {
+            let result = (|| {
+                let api = rustudio_account::cloud::CloudApi::new(client.session, Default::default(), None);
+                let list = if let Some(group) = group_id {
+                    api.group_search_experiences(group)
+                } else if shared {
+                    api.shared_experiences()
+                } else {
+                    api.my_experiences()
+                }
+                .map_err(|e| e.to_string())?;
+                let experiences = list.iter().take(limit).map(Self::cloud_experience_json).collect::<Vec<_>>();
+                Ok(json!({ "experiences": experiences, "truncated": list.len() > limit }))
+            })();
+            let _ = tx.send(result);
+        }).map_err(|e| format!("Could not start the Roblox cloud request: {e}"))?;
+        Ok(Step::Wait(Op::Cloud { rx, open: false, discard_changes: false }, Duration::from_secs(90)))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_list_experience_places(&mut self, a: &J) -> R<Step> {
+        let universe = a.get("universe_id").and_then(|v| v.as_u64()).ok_or("universe_id: a number")?;
+        let client = self.mcp_cloud_client()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("rustudio-mcp-cloud-places".into()).spawn(move || {
+            let result = (|| {
+                let api = rustudio_account::cloud::CloudApi::new(client.session, Default::default(), None);
+                let places = api.places(universe).map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "universe_id": universe,
+                    "places": places.iter().map(|p| json!({ "place_id": p.id, "name": p.name })).collect::<Vec<_>>(),
+                }))
+            })();
+            let _ = tx.send(result);
+        }).map_err(|e| format!("Could not start the Roblox cloud request: {e}"))?;
+        Ok(Step::Wait(Op::Cloud { rx, open: false, discard_changes: false }, Duration::from_secs(90)))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_create_experience(&mut self, a: &J) -> R<Step> {
+        let name = req(a, "name")?.trim().to_string();
+        if name.is_empty() {
+            return Err("name can't be empty".into());
+        }
+        let description = s(a, "description").unwrap_or("").to_string();
+        let group_id = match a.get("group_id") {
+            None | Some(J::Null) => None,
+            Some(v) => Some(v.as_u64().filter(|id| *id > 0).ok_or("group_id must be a positive integer")?),
+        };
+        let open = flag(a, "open", true);
+        let discard = flag(a, "discard_changes", false);
+        if open {
+            self.mcp_may_replace(a)?;
+        }
+        let client = self.mcp_cloud_client()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("rustudio-mcp-create-experience".into()).spawn(move || {
+            let result = client.create_experience(&name, &description, group_id).map(|(universe, place)| {
+                json!({
+                    "universe_id": universe,
+                    "place_id": place,
+                    "root_place_id": place,
+                    "name": name,
+                    "created": true,
+                })
+            }).map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        }).map_err(|e| format!("Could not start the Roblox create request: {e}"))?;
+        Ok(Step::Wait(Op::Cloud { rx, open, discard_changes: discard }, Duration::from_secs(120)))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_create_place(&mut self, a: &J) -> R<Step> {
+        let universe = a.get("universe_id").and_then(|v| v.as_u64()).filter(|id| *id > 0).ok_or("universe_id: a positive number")?;
+        let name = req(a, "name")?.trim().to_string();
+        if name.is_empty() {
+            return Err("name can't be empty".into());
+        }
+        let open = flag(a, "open", true);
+        let discard = flag(a, "discard_changes", false);
+        if open {
+            self.mcp_may_replace(a)?;
+        }
+        let client = self.mcp_cloud_client()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("rustudio-mcp-create-place".into()).spawn(move || {
+            let result = client.create_place(universe, &name).map(|place| {
+                json!({ "universe_id": universe, "place_id": place, "name": name, "created": true })
+            }).map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        }).map_err(|e| format!("Could not start the Roblox create request: {e}"))?;
+        Ok(Step::Wait(Op::Cloud { rx, open, discard_changes: discard }, Duration::from_secs(120)))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_open_place(&mut self, a: &J) -> R<Step> {
         let file = path_arg(a, "file")?;
         if !file.exists() {
@@ -1132,6 +1403,19 @@ impl Editor {
             return Err(format!("{} didn't open (read_output has the reason)", file.display()));
         }
         Ok(Step::Done(self.mcp_session_info()))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_import_experience(&mut self, a: &J) -> R<Step> {
+        let place = a.get("place_id").and_then(|p| p.as_u64()).filter(|id| *id > 0).ok_or("place_id: a positive number")?;
+        self.mcp_may_replace(a)?;
+        if self.game.play.is_some() {
+            self.stop_play();
+        }
+        self.cloud.open_error = None;
+        rustudio_account::session::set_place_context(place);
+        self.perform_open_cloud(place, None, false);
+        Ok(Step::Wait(Op::Import { frames: 0, args: a.clone() }, Duration::from_secs(300)))
     }
 
     fn mcp_open_roblox(&mut self, a: &J) -> R<Step> {
@@ -1159,6 +1443,31 @@ impl Editor {
         self.cloud.open_error = None;
         self.open_team_create(universe, place);
         Ok(Step::Wait(Op::Load { live: true, frames: 0 }, Duration::from_secs(180)))
+    }
+
+    fn mcp_save_roblox_place(&mut self, a: &J) -> R<Step> {
+        use rustudio_account::VersionType;
+        if self.game.play.is_some() {
+            return Err("Play is running: stop first before saving to Roblox".into());
+        }
+        if self.cloud_upload_pending() {
+            return Err("A Roblox save or publish is already waiting for confirmation".into());
+        }
+        if self.game.doc.cloud.is_none() && self.live_team_create_ids().is_none() {
+            return Err("This place has no Roblox destination. Open/create a cloud experience first, or save it to a file with save_place.".into());
+        }
+        let vt = if flag(a, "publish", false) { VersionType::Published } else { VersionType::Saved };
+        let before = self.cloud.last_save_completed;
+        self.cloud.save_error = None;
+        self.cloud.conflict = None;
+        self.save_cloud(vt, flag(a, "overwrite", false));
+        if let Some(e) = self.cloud.save_error.clone().filter(|_| !self.cloud_upload_pending()) {
+            return Err(e);
+        }
+        if !self.cloud_upload_pending() {
+            return Err("The Roblox save did not start; read_output may say why".into());
+        }
+        Ok(Step::Wait(Op::CloudSave { vt, before }, Duration::from_secs(180)))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1617,6 +1926,103 @@ impl Editor {
             Op::Input { until } => (self.harness.run.now().unwrap_or(f32::MAX) >= *until).then(|| ToolResult::text("Input sent")),
             #[cfg(target_arch = "wasm32")]
             Op::Input { .. } => Some(ToolResult::error("send_input is unavailable on web")),
+            Op::Account { id } => {
+                if self.game.account.active_id() == Some(*id) && self.game.account.signed_in() {
+                    return Some(self.mcp_account_status());
+                }
+                if let Some(e) = self.game.account.add_error.clone() {
+                    return Some(ToolResult::error(format!("The Roblox account switch failed: {e}")));
+                }
+                if let crate::account::SessionState::SignedOut(why) = &self.game.account.state {
+                    if !self.game.account.busy() {
+                        return Some(ToolResult::error(format!("The Roblox account switch failed: {why}")));
+                    }
+                }
+                None
+            }
+            Op::CloudSave { vt, before } => {
+                if let Some(e) = self.cloud.save_error.clone() {
+                    return Some(ToolResult::error(format!("Roblox save failed: {e}")));
+                }
+                if let Some(c) = self.cloud.conflict.clone() {
+                    return Some(ToolResult::error(format!(
+                        "Roblox has a newer version of this place (opened {}, server {}); pass overwrite: true to replace it",
+                        c.opened, c.server
+                    )));
+                }
+                let completed = self.cloud.last_save_completed.filter(|(_, kind)| kind == vt);
+                if completed != *before && completed.is_some() && !self.cloud_upload_pending() {
+                    let (_, kind) = completed.unwrap();
+                    let version = self.cloud.last_saved.filter(|(_, k)| *k == kind).map(|(version, _)| version);
+                    return Some(ToolResult::json(&json!({
+                        "saved": true,
+                        "version": version,
+                        "version_type": if kind == rustudio_account::VersionType::Published { "Published" } else { "Saved" },
+                        "publish": kind == rustudio_account::VersionType::Published,
+                        "place": self.game.doc.cloud.as_ref().map(|o| json!({ "universe_id": o.universe_id, "place_id": o.place_id, "name": o.name })),
+                    })));
+                }
+                if !self.cloud_upload_pending() {
+                    return Some(ToolResult::error("The Roblox save ended without confirmation"));
+                }
+                None
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::Cloud { rx, open, discard_changes } => match rx.try_recv() {
+                Ok(Ok(mut body)) => {
+                    let open_now = *open;
+                    let discard = *discard_changes;
+                    if !open_now {
+                        return Some(ToolResult::json(&body));
+                    }
+                    let Some(place) = body.get("place_id").and_then(|v| v.as_u64()) else {
+                        return Some(ToolResult::json(&body));
+                    };
+                    let check = json!({ "discard_changes": discard });
+                    if let Err(e) = self.mcp_may_replace(&check) {
+                        body["opened"] = json!(false);
+                        body["open_error"] = json!(format!("Created, but not opened: {e}"));
+                        return Some(ToolResult::json(&body));
+                    }
+                    if self.game.play.is_some() {
+                        self.stop_play();
+                    }
+                    self.cloud.open_error = None;
+                    self.perform_open_cloud(place, None, false);
+                    *op = Op::Load { live: false, frames: 0 };
+                    None
+                }
+                Ok(Err(e)) => Some(ToolResult::error(e)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(ToolResult::error("The Roblox cloud request stopped unexpectedly")),
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::Import { frames, args } => {
+                if let Some(e) = self.cloud.open_error.clone() {
+                    return Some(ToolResult::error(format!("The experience didn't open for import: {e}")));
+                }
+                if self.place_loading() {
+                    *frames = 0;
+                    return None;
+                }
+                *frames += 1;
+                if *frames <= 2 {
+                    return None;
+                }
+                let args = args.clone();
+                return Some(match self.mcp_project_bootstrap(&args) {
+                    Ok(mut body) => {
+                        body["imported"] = json!(true);
+                        body["opened_place"] = json!(self.game.doc.cloud.as_ref().map(|o| json!({
+                            "universe_id": o.universe_id,
+                            "place_id": o.place_id,
+                            "name": o.name,
+                        })));
+                        ToolResult::json(&body)
+                    }
+                    Err(e) => ToolResult::error(format!("The experience opened, but project import failed: {e}")),
+                });
+            }
             Op::Load { live, frames } => {
                 if let Some(e) = self.cloud.open_error.clone() {
                     return Some(ToolResult::error(format!("The place didn't open: {e}")));
@@ -1877,6 +2283,12 @@ impl Editor {
             Op::Play { want: false } => ToolResult::error("Play didn't stop in a minute"),
             Op::Input { .. } => ToolResult::error("The input wasn't all sent in time"),
             Op::Load { live, .. } => ToolResult::error(if *live { "Still joining the Team Create session (it keeps going; session_info shows when it's in)" } else { "The place is still loading (it keeps going; session_info shows when it's in)" }),
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::Import { .. } => ToolResult::error("The experience is still opening for import (it keeps going; session_info shows when it's in)"),
+            Op::Account { .. } => ToolResult::error("Roblox is still checking the saved account session"),
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::Cloud { .. } => ToolResult::error("The Roblox cloud request timed out"),
+            Op::CloudSave { .. } => ToolResult::error("Roblox is still saving or publishing the place"),
             Op::TcWait { out_from, .. } => {
                 let mut st = self.mcp_live_status();
                 st["settled"] = json!(false);

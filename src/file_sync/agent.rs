@@ -13,9 +13,17 @@ use serde_json::{json, Value as J};
 use crate::project::{FileKind, Origin};
 
 use super::plan::{self, Scope};
-use super::settings::Initial;
+use super::settings::{AskDeletes, Initial, LogLevel, Prompts};
 use super::Reason;
 use crate::app::Editor;
+
+fn s<'a>(a: &'a J, k: &str) -> Option<&'a str> {
+    a.get(k).and_then(|v| v.as_str())
+}
+
+fn flag(a: &J, k: &str, d: bool) -> bool {
+    a.get(k).and_then(|v| v.as_bool()).unwrap_or(d)
+}
 
 fn line_json(l: &plan::Line, rel: &dyn Fn(&std::path::Path) -> String, with_diff: bool, limit: usize) -> J {
     let mut j = json!({ "change": l.kind, "path": l.path, "class": l.class });
@@ -141,6 +149,137 @@ fn duplicate_folder_warnings(ed: &Editor, att: &super::Attached) -> Vec<J> {
 }
 
 impl Editor {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn mcp_project_bootstrap(&mut self, a: &J) -> Result<J, String> {
+        let parent = match s(a, "parent") {
+            Some(p) => {
+                let p = PathBuf::from(p);
+                if !p.is_absolute() {
+                    return Err("parent must be an absolute path".into());
+                }
+                p
+            }
+            None => crate::project_bootstrap::default_parent(&self.game.doc),
+        };
+        let name = s(a, "name")
+            .map(str::to_owned)
+            .unwrap_or_else(|| crate::project_bootstrap::default_name(&self.game.doc));
+        let opts = crate::project_bootstrap::BootstrapOptions {
+            parent,
+            name,
+            github: flag(a, "github", false),
+            private: flag(a, "private", true),
+        };
+        self.game.sync_camera_to_doc();
+        let report = crate::project_bootstrap::bootstrap(&self.game.doc, &opts)?;
+        let attach = self.file_sync_attach(&report.export.project_file, Initial::Place);
+        let mut warnings = report.warnings.clone();
+        warnings.extend(report.export.warnings.iter().cloned());
+        let attach_error = attach.as_ref().err().cloned();
+        if let Err(e) = attach {
+            warnings.push(format!("project created, but File Sync did not attach: {e}"));
+        }
+        Ok(json!({
+            "dir": report.dir.display().to_string(),
+            "project": report.export.project_file.display().to_string(),
+            "scripts": report.export.scripts,
+            "folders": report.export.folders,
+            "models": report.export.models,
+            "git_initialized": report.git_initialized,
+            "git_committed": report.git_committed,
+            "github_remote": report.github_remote,
+            "file_sync_attached": attach_error.is_none(),
+            "attach_error": attach_error,
+            "warnings": warnings,
+        }))
+    }
+
+    pub(crate) fn file_sync_mcp_configure(&mut self, a: &J) -> Result<J, String> {
+        fn bool_field(v: Option<&J>, key: &str, out: &mut bool) -> Result<(), String> {
+            if let Some(v) = v {
+                *out = v.as_bool().ok_or_else(|| format!("{key}: true or false"))?;
+            }
+            Ok(())
+        }
+        fn usize_field(v: Option<&J>, key: &str, min: u64, out: &mut usize) -> Result<(), String> {
+            if let Some(v) = v {
+                let n = v.as_u64().ok_or_else(|| format!("{key}: a non-negative integer"))?;
+                if n < min {
+                    return Err(format!("{key}: at least {min}"));
+                }
+                *out = n as usize;
+            }
+            Ok(())
+        }
+
+        let mut next = self.file_sync.settings.clone();
+        if let Some(v) = s(a, "on_attach") {
+            next.initial = Initial::parse(v).ok_or("on_attach: preview, files or place")?;
+        }
+        if let Some(v) = s(a, "prompts") {
+            next.prompts = match v {
+                "always" => Prompts::Always,
+                "threshold" => Prompts::Threshold,
+                "never" => Prompts::Never,
+                _ => return Err("prompts: always, threshold or never".into()),
+            };
+        }
+        if let Some(v) = s(a, "ask_deletes") {
+            next.ask_deletes = match v {
+                "always" => AskDeletes::Always,
+                "live" => AskDeletes::Live,
+                "never" => AskDeletes::Never,
+                _ => return Err("ask_deletes: always, live or never".into()),
+            };
+        }
+        if let Some(v) = s(a, "log_level") {
+            next.log_level = match v {
+                "error" => LogLevel::Error,
+                "warn" => LogLevel::Warn,
+                "info" => LogLevel::Info,
+                "verbose" => LogLevel::Verbose,
+                _ => return Err("log_level: error, warn, info or verbose".into()),
+            };
+        }
+        bool_field(a.get("auto_attach"), "auto_attach", &mut next.auto_attach)?;
+        bool_field(a.get("hydrate"), "hydrate", &mut next.hydrate)?;
+        bool_field(a.get("keep_unknowns"), "keep_unknowns", &mut next.keep_unknowns)?;
+        bool_field(a.get("keep_unknowns_live"), "keep_unknowns_live", &mut next.keep_unknowns_live)?;
+        bool_field(a.get("two_way"), "two_way", &mut next.two_way)?;
+        bool_field(a.get("syncback_props"), "syncback_props", &mut next.syncback_props)?;
+        bool_field(a.get("code_only"), "code_only", &mut next.code_only)?;
+        bool_field(a.get("open_in_editor"), "open_in_editor", &mut next.open_in_editor)?;
+        usize_field(a.get("threshold"), "threshold", 0, &mut next.threshold)?;
+        usize_field(a.get("live_batch"), "live_batch", 0, &mut next.live_batch)?;
+        usize_field(a.get("diff_lines"), "diff_lines", 1, &mut next.diff_lines)?;
+
+        if next != self.file_sync.settings {
+            self.file_sync.settings = next;
+            self.file_sync.save_settings();
+        }
+        let s = &self.file_sync.settings;
+        Ok(json!({
+            "saved": true,
+            "settings": {
+                "on_attach": s.initial.key(),
+                "auto_attach": s.auto_attach,
+                "hydrate": s.hydrate,
+                "keep_unknowns": s.keep_unknowns,
+                "keep_unknowns_live": s.keep_unknowns_live,
+                "two_way": s.two_way,
+                "syncback_props": s.syncback_props,
+                "code_only": s.code_only,
+                "open_in_editor": s.open_in_editor,
+                "prompts": format!("{:?}", s.prompts).to_lowercase(),
+                "threshold": s.threshold,
+                "ask_deletes": format!("{:?}", s.ask_deletes).to_lowercase(),
+                "live_batch": s.live_batch,
+                "diff_lines": s.diff_lines,
+                "log_level": format!("{:?}", s.log_level).to_lowercase(),
+            }
+        }))
+    }
+
     pub(crate) fn file_sync_mcp_status(&self, a: &J) -> J {
         let fs = &self.file_sync;
         let status = format!("{:?}", fs.status()).to_lowercase();
@@ -229,7 +368,7 @@ impl Editor {
         }
         let initial = match a.get("on_attach").and_then(|v| v.as_str()) {
             Some(s) => Initial::parse(s).ok_or("on_attach: \"preview\", \"files\" or \"place\"")?,
-            None => Initial::Preview,
+            None => self.file_sync.settings.initial,
         };
         let remember = a.get("remember").and_then(|v| v.as_bool()).unwrap_or(true);
         let before = self.file_sync.remember;
@@ -298,5 +437,41 @@ impl super::LogEntry {
             super::settings::LogLevel::Info => "info",
             super::settings::LogLevel::Verbose => "verbose",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::{Harness, RustudioApp};
+
+    #[test]
+    fn mcp_file_sync_configure_updates_and_reports_settings() {
+        let ctx = egui::Context::default();
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        let out = ed
+            .file_sync_mcp_configure(&serde_json::json!({
+                "on_attach": "files",
+                "two_way": true,
+                "syncback_props": true,
+                "code_only": false,
+                "prompts": "never",
+                "threshold": 12,
+                "ask_deletes": "never",
+                "live_batch": 10,
+                "log_level": "verbose"
+            }))
+            .unwrap();
+        assert_eq!(out["settings"]["on_attach"], "files");
+        assert_eq!(out["settings"]["two_way"], true);
+        assert_eq!(out["settings"]["syncback_props"], true);
+        assert_eq!(out["settings"]["prompts"], "never");
+        assert_eq!(out["settings"]["threshold"], 12);
+        assert_eq!(out["settings"]["ask_deletes"], "never");
+        assert_eq!(out["settings"]["live_batch"], 10);
+        assert!(ed.file_sync.settings.two_way);
+        assert!(!ed.file_sync.settings.code_only);
+        assert!(ed.file_sync_mcp_configure(&serde_json::json!({ "prompts": "sometimes" })).is_err());
+        assert_eq!(ed.file_sync.settings.threshold, 12);
     }
 }

@@ -459,6 +459,20 @@ impl Client {
         Self::open_with(config, cookie, source)
     }
 
+    /// Validates a saved account's cookie without making it the keyring's
+    /// active session. Separate automation windows can use different saved
+    /// accounts concurrently this way.
+    pub fn open_saved_account(config: AccountConfig, user_id: u64) -> std::result::Result<Client, SignedOut> {
+        let Some((cookie, source)) = session::account_cookie_with_source(user_id) else {
+            return Err(SignedOut::Rejected("that account's saved session is gone from the login keyring; sign in to it again".into()));
+        };
+        let c = Self::open_with(config, cookie, source)?;
+        if c.session.profile.id != user_id {
+            return Err(SignedOut::Rejected("the saved session belongs to another account".into()));
+        }
+        Ok(c)
+    }
+
     /// Validates a given cookie (tests use a made-up one).
     pub fn open_with(
         config: AccountConfig,

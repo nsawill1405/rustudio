@@ -346,6 +346,7 @@ pub mod cloud_ui {
         pub(crate) upload_result: Option<Result<Option<u64>, String>>,
         pub(crate) save_pending: bool,
         pub(crate) last_saved: Option<(u64, VersionType)>,
+        pub(crate) last_save_completed: Option<(u64, VersionType)>,
         pub(crate) conflict: Option<Conflict>,
         pub(crate) conflict_from_dialog: bool,
         pub confirm_copy_save: Option<VersionType>,
@@ -406,6 +407,7 @@ pub mod cloud_ui {
                 upload_result: None,
                 save_pending: false,
                 last_saved: None,
+                last_save_completed: None,
                 conflict: None,
                 conflict_from_dialog: false,
                 confirm_copy_save: None,
@@ -1150,6 +1152,8 @@ impl Editor {
         match result {
             Ok(SaveOutcome::Saved { version }) => {
                 self.cloud.last_saved = Some((version, job.vt));
+                let completion = self.cloud.last_save_completed.map(|(n, _)| n).unwrap_or(0) + 1;
+                self.cloud.last_save_completed = Some((completion, job.vt));
                 let moved = current
                     && job.relink
                     && self.live_team_create_ids().is_none()
@@ -2085,6 +2089,8 @@ impl Editor {
                                         }
                                         self.cloud.last_saved = Some((version, save.vt));
                                     }
+                                    let completion = self.cloud.last_save_completed.map(|(n, _)| n).unwrap_or(0) + 1;
+                                    self.cloud.last_save_completed = Some((completion, save.vt));
                                     self.game.doc.mark_saved_at(save.revision);
                                     let place_name = live
                                         .origin

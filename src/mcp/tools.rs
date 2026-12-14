@@ -49,8 +49,11 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("bee_clip", Edit, true, true,
         "Undo or redo a focused clip edit, or save the clip into the rig's AnimSaves. Save updates a previously opened clip; replacing another same-name save needs overwrite. Use save_place separately to persist the place.",
         r#"{"clip_id":{"type":"string"},"action":{"enum":["undo","redo","save"]},"overwrite":{"type":"boolean"}}"#, ["clip_id","action"]),
+    tool!("account_status", Read, false, false,
+        "The Roblox sign-in state for this window: active account id/name/display name, whether Roblox accepted the session this run, whether a switch is still checking, storage backend, and saved accounts available for switching. Never returns cookies or tokens.",
+        "{}", []),
     tool!("session_info", Read, false, false,
-        "This rustudio window: pid, title, the open place (file, Roblox place, live Team Create session), mode (edit / play / run and the side shown), whether it has unsaved changes, instance count, which MCP tool groups are on, and the other rustudio windows with MCP on (their URLs).",
+        "This rustudio window: pid, title, active Roblox account (never its token), the open place (file, Roblox place, live Team Create session), mode (edit / play / run and the side shown), whether it has unsaved changes, instance count, which MCP tool groups are on, and the other rustudio windows with MCP on (their URLs).",
         "{}", []),
     #[cfg(not(target_arch = "wasm32"))]
     tool!("agent_notes", Read, false, false,
@@ -121,6 +124,9 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("scan_z_fighting", Read, false, false,
         "Scans visible block Part geometry under a path (default Workspace) for same-facing coplanar faces within 0.005 studs whose rectangles overlap. Returns exact face pairs and gaps, plus how many visible BaseParts were unsupported (meshes, unions, wedges, terrain and other non-block geometry). Read-only candidate scan: inspect before editing; touching edges within 0.001 studs do not count.",
         r#"{"path": PATH, "limit": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "Maximum returned pairs, default 100. 0 returns only the total."}}"#, []),
+    tool!("list_custom_types", Read, false, false,
+        "Lists Fragua-compatible custom types registered in ServerStorage/Fragua/Types: id, display name, inheritance chain backing class, icon and schema properties. The bundled Fragua plugin seeds and edits this registry; instances remain tagged backing instances compatible with Roblox Studio.",
+        "{}", []),
     tool!("grep_scripts", Read, false, false,
         "Searches every script's Source for a substring (case-sensitive); returns path:line: text for each match.",
         r#"{"pattern": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Default 200 matches"}}"#, ["pattern"]),
@@ -178,6 +184,9 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("create_instance", Edit, true, true,
         "Creates an instance under `parent` with optional name and properties (project-file JSON values). Returns its path and id.",
         r#"{"parent": PATH, "class": {"type": "string"}, "name": {"type": "string"}, "properties": {"type": "object"}}"#, ["parent", "class"]),
+    tool!("insert_custom_type", Edit, true, true,
+        "Inserts a Fragua-compatible custom type from ServerStorage/Fragua/Types as its resolved backing engine class, with its schema default attributes, _FraguaType marker and FraguaInstance tag. parent defaults to Workspace. Returns its path, id and backing class.",
+        r#"{"type": {"type": "string", "description": "Custom type id or display name"}, "parent": PATH}"#, ["type"]),
     tool!("clone_instance", Edit, true, true,
         "Copies an instance (with its descendants) under `parent` (default: its own parent). Returns the copy's path and id.",
         r#"{"path": PATH, "parent": PATH}"#, ["path"]),
@@ -193,9 +202,16 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("apply_project", Edit, true, true,
         "Pushes a Rojo / Argon project or plain Script Sync folder into the open place: reads the project file (or the folder's default.project.json / generated service-folder mapping), compares every instance it maps with the place, and creates what's missing, sets what differs (script Source included) and, with delete_extra, deletes what the project's folders no longer have. dry_run (the default) only reports the plan. Applied as one undo step; on a live Team Create place script changes sync automatically in Live Scripting mode or become drafts to commit when Collaborative Editing is enabled.",
         r#"{"project": {"type": "string", "description": "A *.project.json, a folder with one, or a plain Script Sync folder"}, "dry_run": {"type": "boolean", "description": "Default true"}, "delete_extra": {"type": "boolean", "description": "Delete place instances under mapped folders that the project doesn't have (default false)"}}"#, ["project"]),
+    #[cfg(not(target_arch = "wasm32"))]
+    tool!("project_bootstrap", Edit, true, true,
+        "One-click full project setup: exports every standard service folder into a new project folder, writes .gitignore and .gitattributes, initializes git and makes the first commit, optionally creates and pushes a GitHub remote through an authenticated gh CLI, then attaches File Sync with the place winning. Existing folders are never overwritten; a numbered folder is used instead.",
+        r#"{"parent": {"type": "string", "description": "Parent folder (absolute; default Documents/Roblox Projects or the place file's folder)"}, "name": {"type": "string", "description": "Project folder/repo name (default place name)"}, "github": {"type": "boolean", "description": "Create and push a GitHub remote with gh (default false)"}, "private": {"type": "boolean", "description": "Make the GitHub repository private (default true)"}}"#, []),
     tool!("file_sync_attach", Edit, true, true,
-        "Attaches a Rojo / Argon project or a plain Script Sync folder to the open place (any place: a file, a Roblox place, a live Team Create session) as the File Sync button does: files saved on disk from then on reach the place (and the Team Create server). A plain Script Sync folder has service folders such as ReplicatedStorage / ServerScriptService at it or under src/; rustudio writes a small hidden project mapping there; AGENTS.md.luau maps to a ModuleScript named AGENTS.md. on_attach: \"preview\" (default: the differences wait, see file_sync_status; file_sync_apply makes the files win), \"files\" (applied at once, still waiting over the threshold / in live places), \"place\" (the place is kept; only later file changes sync). remember (default true) attaches it again when this place opens.",
+        "Attaches a Rojo / Argon project or a plain Script Sync folder to the open place (any place: a file, a Roblox place, a live Team Create session) as the File Sync button does: files saved on disk from then on reach the place (and the Team Create server). A plain Script Sync folder has service folders such as ReplicatedStorage / ServerScriptService at it or under src/; rustudio writes a small hidden project mapping there; AGENTS.md.luau maps to a ModuleScript named AGENTS.md. on_attach: \"preview\", \"files\" or \"place\"; omitted uses the saved on_attach setting from file_sync_configure. remember (default true) attaches it again when this place opens.",
         r#"{"project": {"type": "string", "description": "A *.project.json, a folder with one, or a plain Script Sync folder (absolute)"}, "on_attach": {"enum": ["preview", "files", "place"]}, "remember": {"type": "boolean"}}"#, ["project"]),
+    tool!("file_sync_configure", Edit, true, false,
+        "Reads or changes File Sync's saved settings and returns them: on_attach (preview/files/place), auto_attach, hydrate, keep_unknowns, keep_unknowns_live, two_way, syncback_props, code_only, open_in_editor, prompts (always/threshold/never), threshold, ask_deletes (always/live/never), live_batch, diff_lines and log_level (error/warn/info/verbose). Use file_sync_attach to turn syncing on for a project; this configures how it behaves.",
+        r#"{"on_attach": {"enum": ["preview", "files", "place"]}, "auto_attach": {"type": "boolean"}, "hydrate": {"type": "boolean"}, "keep_unknowns": {"type": "boolean"}, "keep_unknowns_live": {"type": "boolean"}, "two_way": {"type": "boolean"}, "syncback_props": {"type": "boolean"}, "code_only": {"type": "boolean"}, "open_in_editor": {"type": "boolean"}, "prompts": {"enum": ["always", "threshold", "never"]}, "threshold": {"type": "integer", "minimum": 0}, "ask_deletes": {"enum": ["always", "live", "never"]}, "live_batch": {"type": "integer", "minimum": 0}, "diff_lines": {"type": "integer", "minimum": 1}, "log_level": {"enum": ["error", "warn", "info", "verbose"]}}"#, []),
     tool!("file_sync_apply", Edit, true, true,
         "Applies the File Sync changes waiting for an OK (planned again against the files and the place as they are now), or with all=true makes the whole place match every file now; skip=true drops the waiting changes instead. Returns the log of what changed. In a live place, script sources are committed and followed (file_sync_status).",
         r#"{"all": {"type": "boolean"}, "skip": {"type": "boolean"}}"#, []),
@@ -231,12 +247,38 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("open_place", Places, true, false,
         "Opens a place or model file (.rbxl / .rbxlx / .rbxm / .rbxmx) or a project folder / *.project.json, replacing the open place. Refuses when the open place has unsaved changes unless discard_changes is true.",
         r#"{"file": {"type": "string"}, "discard_changes": {"type": "boolean"}}"#, ["file"]),
+    tool!("switch_account", Places, true, false,
+        "Switches this window to a saved Roblox account by numeric user id, username or display name, waits for Roblox to accept its saved session, and returns account_status. Tokens are never accepted or returned by MCP; add them once in the account menu or start rustudio with RUSTUDIO_COOKIE_FILE, RUSTUDIO_ACCOUNT_ID or RUSTUDIO_ACCOUNT.",
+        r#"{"account": {"type": "string", "description": "Saved account username/display name or numeric user id"}}"#, ["account"]),
+    #[cfg(not(target_arch = "wasm32"))]
+    tool!("list_experiences", Read, false, false,
+        "Lists Roblox experiences the signed-in account can use: mine by default, shared Team Create experiences with source=shared, or a group with group_id. Returns universe/root place ids, names, creator and whether Team Create is enabled.",
+        r#"{"source": {"enum": ["mine", "shared"]}, "group_id": {"type": "integer", "minimum": 1}, "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 50"}}"#, []),
+    #[cfg(not(target_arch = "wasm32"))]
+    tool!("list_experience_places", Read, false, false,
+        "Lists the places in a Roblox experience by universe id, with ids and names, so one can be opened with open_roblox_place or joined with join_team_create.",
+        r#"{"universe_id": {"type": "integer"}}"#, ["universe_id"]),
+    #[cfg(not(target_arch = "wasm32"))]
+    tool!("import_experience", Places, true, false,
+        "Opens an existing Roblox cloud place, waits for it to load, exports it as a full project folder with .gitignore/.gitattributes, initializes git and optionally GitHub, and attaches File Sync. This is the one-call import path; use open_roblox_place alone when no project folder is wanted.",
+        r#"{"place_id": {"type": "integer", "minimum": 1}, "parent": {"type": "string", "description": "Parent folder (absolute)"}, "name": {"type": "string"}, "github": {"type": "boolean", "description": "Create and push a GitHub remote with gh (default false)"}, "private": {"type": "boolean", "description": "Make the GitHub repository private (default true)"}, "discard_changes": {"type": "boolean"}}"#, ["place_id"]),
+    #[cfg(not(target_arch = "wasm32"))]
+    tool!("create_experience", Places, true, false,
+        "Creates a new Roblox experience with the signed-in account (personal or group) and returns its universe_id and root place_id. open=true (the default) opens the new start place in this window after creation; unsaved changes still require discard_changes=true.",
+        r#"{"name": {"type": "string"}, "description": {"type": "string"}, "group_id": {"type": "integer", "minimum": 1}, "open": {"type": "boolean", "description": "Default true"}, "discard_changes": {"type": "boolean"}}"#, ["name"]),
+    #[cfg(not(target_arch = "wasm32"))]
+    tool!("create_place", Places, true, false,
+        "Creates an additional place in an existing Roblox experience and returns its place_id. open=true (the default) opens it in this window after creation; unsaved changes still require discard_changes=true.",
+        r#"{"universe_id": {"type": "integer"}, "name": {"type": "string"}, "open": {"type": "boolean", "description": "Default true"}, "discard_changes": {"type": "boolean"}}"#, ["universe_id", "name"]),
     tool!("open_roblox_place", Places, true, false,
         "Opens a place from Roblox (as File > Open from Roblox), optionally a version or as a local copy, and waits until it has loaded.",
         r#"{"place_id": {"type": "integer"}, "version": {"type": "integer"}, "local_copy": {"type": "boolean"}, "discard_changes": {"type": "boolean"}}"#, ["place_id"]),
     tool!("join_team_create", Places, true, false,
         "Joins a Team Create session (universe and place ids) and waits until its DataModel is in (up to 3 minutes).",
         r#"{"universe_id": {"type": "integer"}, "place_id": {"type": "integer"}, "discard_changes": {"type": "boolean"}}"#, ["universe_id", "place_id"]),
+    tool!("save_roblox_place", Places, true, false,
+        "Saves the open cloud-linked place back to Roblox and waits for confirmation. For a live Team Create session this asks the Team Create server to save; otherwise it uploads the current place as a new Saved version. publish=true publishes instead. overwrite=true accepts Roblox's newer-version conflict prompt.",
+        r#"{"publish": {"type": "boolean", "description": "Default false"}, "overwrite": {"type": "boolean", "description": "Default false"}}"#, []),
     tool!("save_place", Places, true, false,
         "Writes the open place to a file (.rbxl binary or .rbxlx XML by extension). By default a copy: the window keeps its place (a live Team Create session stays live). copy=false makes the file the place's own (as File > Save As), not allowed for live places.",
         r#"{"file": {"type": "string", "description": "Absolute path"}, "copy": {"type": "boolean", "description": "Default true"}}"#, ["file"]),
@@ -281,6 +323,7 @@ pub fn available_on_target(name: &str) -> bool {
             "file_sync_status"
                 | "file_sync_diff"
                 | "file_sync_attach"
+                | "file_sync_configure"
                 | "file_sync_apply"
                 | "file_sync_detach"
                 | "insert_model"
