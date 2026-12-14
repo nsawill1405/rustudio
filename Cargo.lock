@@ -7392,7 +7392,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "ael-engine",
  "android-activity",
@@ -7458,7 +7458,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-account"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "base64 0.23.1",
  "dirs 6.0.0",
@@ -7479,7 +7479,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-addons"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "flate2",
  "rustudio-core",
@@ -7490,7 +7490,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-android"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "android-activity",
  "log",
@@ -7500,7 +7500,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-core"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "android_log-sys",
  "blake3",
@@ -7540,7 +7540,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-engine"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "blake2",
  "blake3",
@@ -7581,7 +7581,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-ios"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "log",
  "rustudio",
@@ -7590,7 +7590,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-net"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -7634,7 +7634,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-physics"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "flate2",
  "glam 0.30.10",
@@ -7649,7 +7649,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-player"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "bytemuck",
  "chrono",
@@ -7685,7 +7685,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-profiler-ui"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "eframe",
  "egui",
@@ -7701,7 +7701,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-render"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -7723,7 +7723,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-web"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "console_error_panic_hook",
  "eframe",
