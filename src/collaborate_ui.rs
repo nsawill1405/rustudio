@@ -22,6 +22,9 @@ use rustudio_account::collaborators::{
     CollaborateSnapshot, CollaboratorAction, CollaboratorEntry, CollaboratorSearchHit,
     PermissionChange, SubjectKey, SubjectType,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use rustudio_account::vault_agents::VaultPlatformConfig;
+use rustudio_account::vault_agents::{AgentAccountOutcome, AgentAddSummary};
 use rustudio_account::VersionType;
 use rustudio_engine::theme;
 
@@ -53,6 +56,11 @@ enum CollabMsg {
         universe_id: u64,
         enabled: bool,
         res: Result<(), String>,
+    },
+    VaultAgentsFinished {
+        gen: u64,
+        universe_id: u64,
+        res: Result<AgentAddSummary, String>,
     },
     Avatar(u64, egui::ColorImage),
 }
@@ -295,6 +303,16 @@ pub(crate) fn rank_search_hits(
     out
 }
 
+pub(crate) fn vault_agents_button_enabled(
+    can_manage: bool,
+    has_snapshot: bool,
+    loading: bool,
+    busy: bool,
+    has_pending: bool,
+) -> bool {
+    can_manage && has_snapshot && !loading && !busy && !has_pending
+}
+
 /// Persistent UI state for the Collaborate dialog, stored on [`Editor`].
 pub struct CollaborateState {
     tx: Sender<CollabMsg>,
@@ -309,6 +327,10 @@ pub struct CollaborateState {
 
     saving: bool,
     toggling_tc: bool,
+    vault_agents_busy: bool,
+    vault_agents_gen: u64,
+    vault_agents_summary: Option<AgentAddSummary>,
+    vault_agents_error: Option<String>,
     confirm_disable_tc: bool,
     /// When `Some(universe_id)`, automatically join the live Team Create session
     /// once the reloaded snapshot confirms Team Create is enabled (e.g. right
@@ -347,6 +369,10 @@ impl Default for CollaborateState {
             pending: PendingEdits::default(),
             saving: false,
             toggling_tc: false,
+            vault_agents_busy: false,
+            vault_agents_gen: 0,
+            vault_agents_summary: None,
+            vault_agents_error: None,
             confirm_disable_tc: false,
             join_after_load: None,
             status_err: None,
@@ -373,6 +399,10 @@ impl CollaborateState {
         self.snapshot = None;
         self.load_error = None;
         self.pending.clear();
+        self.vault_agents_gen = self.vault_agents_gen.wrapping_add(1);
+        self.vault_agents_busy = false;
+        self.vault_agents_summary = None;
+        self.vault_agents_error = None;
         self.confirm_disable_tc = false;
         self.join_after_load = None;
         self.status_err = None;
@@ -645,6 +675,55 @@ impl Editor {
         });
     }
 
+    fn collaborate_start_add_vault_agents(&mut self, universe_id: u64) {
+        if self.collaborate.vault_agents_busy {
+            return;
+        }
+        let Some(snapshot) = self.collaborate.snapshot.clone() else {
+            return;
+        };
+        self.collaborate.vault_agents_gen = self.collaborate.vault_agents_gen.wrapping_add(1);
+        let gen = self.collaborate.vault_agents_gen;
+        self.collaborate.vault_agents_summary = None;
+        self.collaborate.vault_agents_error = None;
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (gen, universe_id, snapshot);
+            self.collaborate.vault_agents_error =
+                Some("Adding Vault Platform agents is only available in the desktop app.".into());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let config = match VaultPlatformConfig::from_env() {
+                Ok(config) => config,
+                Err(error) => {
+                    self.collaborate.vault_agents_error = Some(error.to_string());
+                    return;
+                }
+            };
+            self.collaborate.vault_agents_busy = true;
+            let factory = self.cloud.factory(self.game.account.shared_client());
+            let tx = self.collaborate.tx.clone();
+            std::thread::spawn(move || {
+                let res = match factory() {
+                    Some(api) => rustudio_account::vault_agents::run_agent_collaborator_sync(
+                        &api,
+                        &snapshot,
+                        &config,
+                    )
+                    .map_err(|e| e.to_string()),
+                    None => Err("Sign in to Roblox to add collaborators.".into()),
+                };
+                let _ = tx.send(CollabMsg::VaultAgentsFinished {
+                    gen,
+                    universe_id,
+                    res,
+                });
+            });
+        }
+    }
+
     fn collaborate_start_tc_toggle(&mut self, universe_id: u64, enabled: bool) {
         self.collaborate.load_gen = self.collaborate.load_gen.wrapping_add(1);
         let gen = self.collaborate.load_gen;
@@ -857,6 +936,29 @@ impl Editor {
                         }
                     }
                 }
+                CollabMsg::VaultAgentsFinished {
+                    gen,
+                    universe_id,
+                    res,
+                } => {
+                    if gen != self.collaborate.vault_agents_gen {
+                        continue;
+                    }
+                    self.collaborate.vault_agents_busy = false;
+                    match res {
+                        Ok(summary) => {
+                            let applied = summary.has_changes();
+                            self.collaborate.vault_agents_summary = Some(summary);
+                            self.collaborate.vault_agents_error = None;
+                            if applied && self.collaborate.loaded_universe == Some(universe_id) {
+                                reload_universe = Some(universe_id);
+                            }
+                        }
+                        Err(e) => {
+                            self.collaborate.vault_agents_error = Some(e);
+                        }
+                    }
+                }
                 CollabMsg::Avatar(uid, img) => {
                     let tex = ctx.load_texture(
                         format!("collab-avatar-{uid}"),
@@ -876,6 +978,7 @@ impl Editor {
         if self.collaborate.loading
             || self.collaborate.saving
             || self.collaborate.toggling_tc
+            || self.collaborate.vault_agents_busy
             || self.collaborate.searching
             || self.collaborate.join_after_load.is_some()
             || self
@@ -899,6 +1002,7 @@ impl Editor {
             // closed the Collaborate window right after clicking.
             if self.collaborate.toggling_tc
                 || self.collaborate.saving
+                || self.collaborate.vault_agents_busy
                 || self.collaborate.join_after_load.is_some()
             {
                 let (_, origin) = self.live_universe_and_origin();
@@ -958,6 +1062,7 @@ impl Editor {
         let mut want_publish = false;
         let mut want_join_tc = false;
         let mut want_save = false;
+        let mut want_add_vault_agents = false;
         let mut want_tc_toggle: Option<bool> = None;
         let mut fly_cframe: Option<rbx_types::CFrame> = None;
         let mut open_script_guid: Option<(String, Option<usize>)> = None;
@@ -1052,7 +1157,24 @@ impl Editor {
                 // 2. Collaborators section header + subtle inline Team Create toggle
                 let snap_opt = self.collaborate.snapshot.clone();
                 let tc_enabled = snap_opt.as_ref().and_then(|s| s.team_create_enabled);
-                let header_busy = self.collaborate.toggling_tc || self.collaborate.saving;
+                let header_busy = self.collaborate.toggling_tc
+                    || self.collaborate.saving
+                    || self.collaborate.vault_agents_busy;
+                let has_pending = snap_opt
+                    .as_ref()
+                    .is_some_and(|s| !self.collaborate.pending.is_empty(&s.collaborators));
+                let vault_enabled = vault_agents_button_enabled(
+                    can_manage,
+                    snap_opt.is_some(),
+                    self.collaborate.loading,
+                    header_busy,
+                    has_pending,
+                );
+                let vault_label = if self.collaborate.vault_agents_busy {
+                    "Adding Agents…"
+                } else {
+                    "Add Vault Agents"
+                };
                 body_ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Collaborators")
@@ -1060,7 +1182,7 @@ impl Editor {
                             .strong()
                             .color(theme::text()),
                     );
-                    if self.collaborate.loading {
+                    if self.collaborate.loading || self.collaborate.vault_agents_busy {
                         ui.add_space(6.0);
                         ui.add(egui::Spinner::new().size(13.0));
                     }
@@ -1086,6 +1208,42 @@ impl Editor {
                                         self.collaborate.confirm_disable_tc = true;
                                     }
                                 }
+                            }
+                            ui.add_space(8.0);
+                            let fill = if vault_enabled {
+                                theme::accent()
+                            } else {
+                                theme::panel_alt()
+                            };
+                            let fg = if vault_enabled {
+                                theme::text_on(fill)
+                            } else {
+                                theme::text_dim()
+                            };
+                            let button = ui.add_enabled(
+                                vault_enabled,
+                                egui::Button::new(RichText::new(vault_label).size(12.0).color(fg))
+                                    .fill(fill)
+                                    .corner_radius(egui::CornerRadius::same(5))
+                                    .min_size(Vec2::new(0.0, 24.0)),
+                            );
+                            let button = if vault_enabled {
+                                button.on_hover_text(
+                                    "Add enabled Roblox agent accounts from Vault Platform as Edit collaborators",
+                                )
+                            } else if has_pending {
+                                button.on_disabled_hover_text(
+                                    "Save or discard your pending collaborator changes first",
+                                )
+                            } else if !self.collaborate.loading && !header_busy {
+                                button.on_disabled_hover_text(
+                                    "Vault Platform agent sync is unavailable for this experience",
+                                )
+                            } else {
+                                button
+                            };
+                            if button.clicked() {
+                                want_add_vault_agents = true;
                             }
                         } else if tc_enabled == Some(true) || in_live_session {
                             ui.label(
@@ -1193,6 +1351,8 @@ impl Editor {
 
                 body_ui.add_space(6.0);
                 body_ui.separator();
+
+                self.draw_vault_agents_status(&mut body_ui);
 
                 // 3. Flat scrollable collaborator list
                 let err_reserve = if self.collaborate.status_err.is_some()
@@ -1305,7 +1465,9 @@ impl Editor {
                     .as_ref()
                     .map(|s| self.collaborate.pending.dirty_count(&s.collaborators))
                     .unwrap_or(0);
-                let busy = self.collaborate.saving || self.collaborate.toggling_tc;
+                let busy = self.collaborate.saving
+                    || self.collaborate.toggling_tc
+                    || self.collaborate.vault_agents_busy;
                 let save_enabled = can_manage && dirty_count > 0 && !busy;
 
                 footer_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1372,6 +1534,9 @@ impl Editor {
             if want_save {
                 self.collaborate_start_save(uid);
             }
+            if want_add_vault_agents {
+                self.collaborate_start_add_vault_agents(uid);
+            }
             if let Some(enabled) = want_tc_toggle {
                 self.collaborate_start_tc_toggle(uid, enabled);
             }
@@ -1389,6 +1554,101 @@ impl Editor {
             ctx.copy_text(link);
             self.collaborate.copied_at = Some(Instant::now());
         }
+    }
+
+    fn draw_vault_agents_status(&self, ui: &mut egui::Ui) {
+        let error = self.collaborate.vault_agents_error.as_deref();
+        let summary = self.collaborate.vault_agents_summary.as_ref();
+        if error.is_none() && summary.is_none() {
+            return;
+        }
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(theme::panel_alt())
+            .stroke(Stroke::new(1.0, theme::divider()))
+            .corner_radius(4.0)
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                if let Some(err) = error {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Vault agents: {err}"))
+                                .size(12.0)
+                                .color(theme::error()),
+                        )
+                        .wrap(),
+                    );
+                    return;
+                }
+                let Some(summary) = summary else {
+                    return;
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Vault agents")
+                            .size(12.0)
+                            .strong()
+                            .color(theme::text()),
+                    );
+                    ui.label(
+                        RichText::new(summary.headline())
+                            .size(12.0)
+                            .color(theme::text_dim()),
+                    );
+                });
+                if let Some(err) = &summary.save_error {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Save failed: {err}"))
+                                .size(11.5)
+                                .color(theme::error()),
+                        )
+                        .wrap(),
+                    );
+                }
+                if summary.accounts.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "No Roblox agent accounts were returned by Vault Platform.",
+                            )
+                            .size(11.5)
+                            .color(theme::text_dim()),
+                        )
+                        .wrap(),
+                    );
+                    return;
+                }
+                for account in &summary.accounts {
+                    let (color, detail) = match account.outcome {
+                        AgentAccountOutcome::Added => {
+                            (theme::success(), "Added with Edit".to_string())
+                        }
+                        AgentAccountOutcome::Upgraded => (
+                            theme::success(),
+                            "Upgraded from Play to Edit".to_string(),
+                        ),
+                        AgentAccountOutcome::Skipped => (
+                            theme::text_dim(),
+                            account
+                                .detail
+                                .clone()
+                                .unwrap_or_else(|| "Skipped".into()),
+                        ),
+                        AgentAccountOutcome::Failed => {
+                            let detail = account
+                                .detail
+                                .clone()
+                                .unwrap_or_else(|| "Failed".into());
+                            (theme::error(), format!("Failed: {detail}"))
+                        }
+                    };
+                    let line = format!("{}: {}", account.identity(), detail);
+                    ui.add(
+                        egui::Label::new(RichText::new(line).size(11.5).color(color)).wrap(),
+                    );
+                }
+            });
     }
 
     fn draw_empty_gate(
@@ -1805,7 +2065,9 @@ impl Editor {
                 .map(|e| (e, true)),
         );
 
-        let busy = self.collaborate.saving || self.collaborate.toggling_tc;
+        let busy = self.collaborate.saving
+            || self.collaborate.toggling_tc
+            || self.collaborate.vault_agents_busy;
 
         for (entry, is_new) in rows {
             let key = entry.key();
@@ -2543,5 +2805,87 @@ mod tests {
         ed.collaborate_poll(&ctx, Some(origin));
         assert!(ed.confirm_discard.is_none());
         assert!(ed.cloud.live_collaborators_open);
+    }
+
+    #[test]
+    fn vault_agents_button_requires_manage_snapshot_and_clean_pending_state() {
+        assert!(vault_agents_button_enabled(true, true, false, false, false));
+        assert!(!vault_agents_button_enabled(false, true, false, false, false));
+        assert!(!vault_agents_button_enabled(true, false, false, false, false));
+        assert!(!vault_agents_button_enabled(true, true, true, false, false));
+        assert!(!vault_agents_button_enabled(true, true, false, true, false));
+        assert!(!vault_agents_button_enabled(true, true, false, false, true));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn vault_agents_finished_stores_summary_and_reloads_after_changes() {
+        let (ctx, mut app, origin) = dirty_cloud_editor();
+        let ed = &mut app.ed;
+        ed.collaborate.loaded_universe = Some(111);
+        ed.collaborate.snapshot = Some(sample_snapshot(111, Some(true)));
+        ed.collaborate.vault_agents_gen = 3;
+        ed.collaborate.vault_agents_busy = true;
+        let summary = AgentAddSummary {
+            accounts: vec![rustudio_account::vault_agents::AgentAccountResult {
+                account_id: "agent-1".into(),
+                label: "Agent 1".into(),
+                username: "agent_one".into(),
+                user_id: Some(501),
+                outcome: AgentAccountOutcome::Added,
+                detail: None,
+            }],
+            save_error: None,
+        };
+        ed.collaborate
+            .tx
+            .send(CollabMsg::VaultAgentsFinished {
+                gen: 3,
+                universe_id: 111,
+                res: Ok(summary),
+            })
+            .unwrap();
+
+        ed.collaborate_poll(&ctx, Some(origin));
+
+        assert!(!ed.collaborate.vault_agents_busy);
+        assert_eq!(
+            ed.collaborate
+                .vault_agents_summary
+                .as_ref()
+                .map(AgentAddSummary::added),
+            Some(1)
+        );
+        assert!(ed.collaborate.vault_agents_error.is_none());
+        assert!(ed.collaborate.loading);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn vault_agents_finished_stores_errors_without_reloading() {
+        let (ctx, mut app, origin) = dirty_cloud_editor();
+        let ed = &mut app.ed;
+        ed.collaborate.loaded_universe = Some(111);
+        ed.collaborate.snapshot = Some(sample_snapshot(111, Some(true)));
+        ed.collaborate.vault_agents_gen = 5;
+        ed.collaborate.vault_agents_busy = true;
+        ed.collaborate
+            .tx
+            .send(CollabMsg::VaultAgentsFinished {
+                gen: 5,
+                universe_id: 111,
+                res: Err("Vault Platform unreachable".into()),
+            })
+            .unwrap();
+
+        ed.collaborate_poll(&ctx, Some(origin));
+
+        assert!(!ed.collaborate.vault_agents_busy);
+        assert!(ed.collaborate.vault_agents_summary.is_none());
+        assert_eq!(
+            ed.collaborate.vault_agents_error.as_deref(),
+            Some("Vault Platform unreachable")
+        );
+        assert!(!ed.collaborate.loading);
     }
 }

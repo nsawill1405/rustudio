@@ -74,7 +74,9 @@ and GUIs, without Wine.
   addons), and Toolbox search for the Creator Store and your inventory.
 - **Roblox account & Team Create:** open, save and publish places (including
   sub-places), load assets and avatars, use DataStores, and join live Team
-  Create with two-way 3D comments (`AnnotationsService`, `C`).
+  Create with two-way 3D comments (`AnnotationsService`, `C`). Manage
+  Collaborators can add enabled Roblox agent accounts from Vault Platform in
+  one click (set `VAULT_PLATFORM_URL` and `VAULT_PLATFORM_ADMIN_TOKEN`).
 - **AI Assistant & MCP server:** built-in AI Assistant (Roblox Studio Assistant
   and BYOK providers), plus an MCP server so external AI agents can read and
   edit an open place, run Luau, inspect bytecode, capture profiles, upload

@@ -256,8 +256,66 @@ fn percent_encode_query(s: &str) -> String {
     out
 }
 
+fn parse_username_lookup_body(text: &str) -> Vec<CollaboratorSearchHit> {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = v.get("data").and_then(Value::as_array) {
+        for u in arr {
+            let Some(id) = parse_u64_field(u, "id") else { continue };
+            let name = u.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let display_name = u
+                .get("displayName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&name)
+                .to_string();
+            out.push(CollaboratorSearchHit {
+                subject_type: SubjectType::User,
+                subject_id: id,
+                name,
+                display_name,
+                is_friend: false,
+            });
+        }
+    }
+    out
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl CloudApi {
+    /// Resolves one Roblox username to its exact user via
+    /// `users.roblox.com/v1/usernames/users`.
+    pub fn lookup_username(&self, username: &str) -> Result<Option<CollaboratorSearchHit>> {
+        let username = username.trim();
+        if username.is_empty() {
+            return Ok(None);
+        }
+        let url = format!("{}/v1/usernames/users", self.ep.users);
+        let body = json!({
+            "usernames": [username],
+            "excludeBannedUsers": true,
+        });
+        let (status, text) = self
+            .session
+            .post_csrf(&url, "application/json", body.to_string().as_bytes())?;
+        if !(200..300).contains(&status) {
+            return Err(parse_roblox_error(
+                &text,
+                status,
+                "Looking up Roblox username",
+            ));
+        }
+        let hits = parse_username_lookup_body(&text);
+        Ok(hits
+            .into_iter()
+            .find(|hit| hit.name.eq_ignore_ascii_case(username)))
+    }
+
     /// Fetches collaborator permissions, Team Create status, active live session
     /// members, and the signed-in user's friends list for suggestions.
     pub fn fetch_collaborators(
@@ -522,34 +580,9 @@ impl CloudApi {
             "application/json",
             exact_body.to_string().as_bytes(),
         ) {
-            if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                if let Some(arr) = v.get("data").and_then(Value::as_array) {
-                    for u in arr {
-                        let Some(id) = parse_u64_field(u, "id") else { continue };
-                        let name = u.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                        if name.is_empty() {
-                            continue;
-                        }
-                        let display_name = u
-                            .get("displayName")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&name)
-                            .to_string();
-                        let key = SubjectKey {
-                            kind: SubjectType::User,
-                            id,
-                        };
-                        if seen.insert(key) {
-                            results.push(CollaboratorSearchHit {
-                                subject_type: SubjectType::User,
-                                subject_id: id,
-                                name,
-                                display_name,
-                                is_friend: false,
-                            });
-                        }
-                    }
+            for hit in parse_username_lookup_body(&text) {
+                if seen.insert(hit.key()) {
+                    results.push(hit);
                 }
             }
         }
@@ -1018,34 +1051,9 @@ impl CloudApi {
             .post_csrf_async(&exact_url, "application/json", exact_body.to_string().as_bytes(), &[])
             .await
         {
-            if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                if let Some(arr) = v.get("data").and_then(Value::as_array) {
-                    for u in arr {
-                        let Some(id) = parse_u64_field(u, "id") else { continue };
-                        let name = u.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                        if name.is_empty() {
-                            continue;
-                        }
-                        let display_name = u
-                            .get("displayName")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&name)
-                            .to_string();
-                        let key = SubjectKey {
-                            kind: SubjectType::User,
-                            id,
-                        };
-                        if seen.insert(key) {
-                            results.push(CollaboratorSearchHit {
-                                subject_type: SubjectType::User,
-                                subject_id: id,
-                                name,
-                                display_name,
-                                is_friend: false,
-                            });
-                        }
-                    }
+            for hit in parse_username_lookup_body(&text) {
+                if seen.insert(hit.key()) {
+                    results.push(hit);
                 }
             }
         }
@@ -1343,6 +1351,27 @@ mod tests {
         let non_owner_snap = api.fetch_collaborators(3735, Some(&origin), Some(202)).unwrap();
         assert!(!non_owner_snap.can_manage, "non-owner Edit collaborator must be read-only");
         assert!(non_owner_snap.friends.is_empty());
+    }
+
+    #[test]
+    fn lookup_username_returns_only_the_exact_roblox_user() {
+        let mock = MockServer::start(Arc::new(|req: &MockRequest| {
+            match (req.method.as_str(), path_only(&req.path)) {
+                ("POST", "/users/v1/usernames/users") => MockReply::json(
+                    200,
+                    r#"{"data":[{"id":202,"name":"rippelz","displayName":"Rippelz"}]}"#,
+                ),
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+
+        let api = CloudApi::new(test_session(), Endpoints::mock(&mock.base), None);
+        let found = api.lookup_username("Rippelz").unwrap().unwrap();
+        assert_eq!(found.subject_id, 202);
+        assert_eq!(found.subject_type, SubjectType::User);
+        assert!(api.lookup_username("someone_else").unwrap().is_none());
+        assert!(api.lookup_username("   ").unwrap().is_none());
     }
 
     #[test]
