@@ -445,6 +445,32 @@ Each phase can ship on its own and is useful alone.
 | How tenure is earned; what `access` means in `ActiveSessionMembers` | After @Owner2 adds @testuser2 as an editor, rerun `hasTenure` and `join` as @testuser2 and watch `EstablishedAtMs`. |
 | Whether a user-owned place needs a friend link for edit collaborators | The same step: try adding the account as a non-friend and see what Manage Collaborators says. |
 
+## Add Vault Platform agents
+
+The Manage Collaborators window has an **Add Vault Agents** button. It reads
+the non-secret Roblox agent accounts from Vault Platform's dashboard state
+(`GET <base>/api/dashboard/state` with
+`Authorization: Bearer <admin token>`), resolves missing Roblox user ids
+through `users.roblox.com/v1/usernames/users`, and saves the changes through
+the existing `develop.roblox.com/v2/universes/{universeId}/permissions_batched`
+path.
+
+Only enabled accounts with a resolvable Roblox user id or username are
+included. The experience owner and accounts that already have Edit or Admin
+are skipped, existing Play collaborators are upgraded to Edit, and new
+accounts receive Edit. The window shows how many accounts were added,
+upgraded, skipped and failed, with per-account details and any save error.
+
+Set these environment variables before starting rustudio:
+
+- `VAULT_PLATFORM_URL`: the Vault Platform base URL, for example
+  `http://127.0.0.1:8788` or its Tailscale address.
+- `VAULT_PLATFORM_ADMIN_TOKEN`: the dashboard admin token. It is sent only to
+  that base URL and is never written to config files, logs or error messages.
+
+The dashboard response contains profile fields only and never returns Roblox
+cookies.
+
 ## Do not
 
 - Call `team-create-preemptive`, `team-create`, the teamcreate toggle,
