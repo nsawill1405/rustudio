@@ -1,17 +1,59 @@
 version: 1
-image: vault/ci:rust
-memory_mb: 32768
-cpus: 16
-timeout_seconds: 2700
-commands:
-  - export CARGO_HOME=/workspace/.cargo-home
-  - export TMPDIR=/workspace/.tmp
-  - mkdir -p "$CARGO_HOME" "$TMPDIR" dist
-  - test "$(uname -m)" = "x86_64"
-  - cargo build --workspace --release --locked
-  - tools/linux/package.sh target/release/rustudio dist/rustudio-linux-x86_64.tar.gz
-  - python3 tools/linux/test-package.py dist/rustudio-linux-x86_64.tar.gz
-  - cd dist && sha256sum rustudio-linux-x86_64.tar.gz > SHA256SUMS
-artifacts:
-  - dist/rustudio-linux-x86_64.tar.gz
-  - dist/SHA256SUMS
+targets:
+  - platform: linux-x64
+    image: vault/ci:rust
+    memory_mb: 32768
+    cpus: 16
+    timeout_seconds: 2700
+    commands:
+      - export CARGO_HOME=/workspace/.cargo-home
+      - export TMPDIR=/workspace/.tmp
+      - mkdir -p "$CARGO_HOME" "$TMPDIR" dist
+      - test "$(uname -m)" = "x86_64"
+      - cargo build --workspace --release --locked
+      - tools/linux/package.sh target/release/rustudio dist/rustudio-linux-x86_64.tar.gz
+      - python3 tools/linux/test-package.py dist/rustudio-linux-x86_64.tar.gz
+      - cd dist && sha256sum rustudio-linux-x86_64.tar.gz > SHA256SUMS-linux-x64
+    artifacts:
+      - dist/rustudio-linux-x86_64.tar.gz
+      - dist/SHA256SUMS-linux-x64
+  - platform: windows-x64
+    image: vault/ci:rust
+    memory_mb: 32768
+    cpus: 16
+    timeout_seconds: 3600
+    commands:
+      - export CARGO_HOME=/workspace/.cargo-home
+      - export TMPDIR=/workspace/.tmp
+      - mkdir -p "$CARGO_HOME" "$TMPDIR" dist
+      - test "$(uname -m)" = "x86_64"
+      - cargo xwin build --workspace --release --locked --target x86_64-pc-windows-msvc
+      - stage=dist/rustudio-windows-x64
+      - rm -rf "$stage"
+      - mkdir -p "$stage"
+      - cp target/x86_64-pc-windows-msvc/release/rustudio.exe api-dump.json LICENSE README.md "$stage/"
+      - cp tools/windows/install.ps1 tools/windows/install.cmd tools/windows/uninstall.cmd "$stage/"
+      - if [ -d plugins ]; then cp -R plugins "$stage/plugins"; fi
+      - python3 -c 'import shutil; shutil.make_archive("dist/rustudio-windows-x64", "zip", root_dir="dist", base_dir="rustudio-windows-x64")'
+      - python3 tools/windows/test-package.py dist/rustudio-windows-x64.zip
+      - cd dist && sha256sum rustudio-windows-x64.zip > SHA256SUMS-windows-x64
+    artifacts:
+      - dist/rustudio-windows-x64.zip
+      - dist/SHA256SUMS-windows-x64
+  - platform: macos-universal
+    native: true
+    timeout_seconds: 5400
+    commands:
+      - test "$(uname -s)" = "Darwin"
+      - if ! cargo --version | grep -Eq 'cargo 1\.(9[5-9]|[1-9][0-9][0-9])'; then toolchain=$(rustup toolchain list | awk '/^1\.(9[5-9]|[1-9][0-9][0-9])\./ {print $1; exit}'); test -n "$toolchain"; export RUSTUP_TOOLCHAIN="$toolchain"; fi
+      - command -v cargo >/dev/null
+      - mkdir -p dist
+      - tools/macos/bundle.sh --universal
+      - lipo -archs target/macos/rustudio.app/Contents/MacOS/rustudio | grep -q 'x86_64'
+      - lipo -archs target/macos/rustudio.app/Contents/MacOS/rustudio | grep -q 'arm64'
+      - test -f target/macos/rustudio.app/Contents/Resources/api-dump.json
+      - cp target/macos/rustudio-*-macos-universal.zip dist/rustudio-macos-universal.zip
+      - cd dist && shasum -a 256 rustudio-macos-universal.zip > SHA256SUMS-macos-universal
+    artifacts:
+      - dist/rustudio-macos-universal.zip
+      - dist/SHA256SUMS-macos-universal
