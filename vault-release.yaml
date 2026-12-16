@@ -1,0 +1,17 @@
+version: 1
+image: vault/ci:rust
+memory_mb: 32768
+cpus: 16
+timeout_seconds: 2700
+commands:
+  - export CARGO_HOME=/workspace/.cargo-home
+  - export TMPDIR=/workspace/.tmp
+  - mkdir -p "$CARGO_HOME" "$TMPDIR" dist
+  - test "$(uname -m)" = "x86_64"
+  - cargo build --workspace --release --locked
+  - tools/linux/package.sh target/release/rustudio dist/rustudio-linux-x86_64.tar.gz
+  - python3 tools/linux/test-package.py dist/rustudio-linux-x86_64.tar.gz
+  - cd dist && sha256sum rustudio-linux-x86_64.tar.gz > SHA256SUMS
+artifacts:
+  - dist/rustudio-linux-x86_64.tar.gz
+  - dist/SHA256SUMS
